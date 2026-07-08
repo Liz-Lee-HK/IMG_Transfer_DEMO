@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>DeepAgents MCP 文件代理方案：以图片处理 Demo 为例</title>
+<style>
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  font-size: 15px;
+  line-height: 1.85;
+  color: #283832;
+  background: #f6f8f7;
+}
+.container {
+  max-width: 960px;
+  margin: 0 auto;
+  min-height: 100vh;
+  padding: 48px 34px 72px;
+  background: #fff;
+  box-shadow: 0 0 28px rgba(0,0,0,.04);
+}
+h1 {
+  margin: 0 0 10px;
+  color: #163521;
+  font-size: 2em;
+  line-height: 1.35;
+}
+.subtitle { margin: 0 0 28px; color: #55735e; }
+.toc {
+  margin: 0 0 32px;
+  padding: 20px 26px;
+  background: #f5faf5;
+  border: 1px solid #cfe8d1;
+  border-radius: 8px;
+}
+.toc h2 { margin: 0 0 10px; padding: 0; border: 0; font-size: 1.1em; color: #2e7d32; }
+.toc ul { margin: 0; padding-left: 22px; }
+.toc a { color: #2e5a3e; text-decoration: none; border-bottom: 1px dotted #a5d6a7; }
+h2 {
+  margin: 42px 0 16px;
+  padding-bottom: 8px;
+  color: #1a3c2a;
+  font-size: 1.5em;
+  border-bottom: 2px solid #c8e6c9;
+}
+h3 { margin: 28px 0 10px; color: #2e5a3e; font-size: 1.15em; }
+h3::before { content: "▸ "; color: #66bb6a; }
+p { margin: 10px 0; }
+ul, ol { margin: 10px 0; padding-left: 24px; }
+li { margin: 5px 0; }
+code {
+  font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
+  font-size: .9em;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #eef5ef;
+  color: #2e7d32;
+}
+pre {
+  margin: 14px 0;
+  padding: 16px 20px;
+  overflow-x: auto;
+  border-left: 4px solid #66bb6a;
+  border-radius: 6px;
+  background: #e8f5e9;
+  color: #1d3323;
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+pre code { padding: 0; background: transparent; color: inherit; }
+table {
+  width: 100%;
+  margin: 16px 0 22px;
+  border-collapse: collapse;
+  border: 1px solid #c8e6c9;
+  font-size: .93em;
+}
+th {
+  padding: 10px 14px;
+  background: #66bb6a;
+  color: #fff;
+  text-align: left;
+}
+td {
+  padding: 10px 14px;
+  border-bottom: 1px solid #e8f0e8;
+  vertical-align: top;
+}
+tr:nth-child(even) td { background: #f6fbf6; }
+blockquote {
+  margin: 14px 0;
+  padding: 10px 18px;
+  border-left: 3px solid #a5d6a7;
+  border-radius: 0 6px 6px 0;
+  background: #f1f8e9;
+  color: #46654c;
+}
+.ok {
+  margin: 16px 0;
+  padding: 14px 18px;
+  border: 1px solid #cfe8d1;
+  border-left: 4px solid #66bb6a;
+  border-radius: 8px;
+  background: #f7fbf7;
+}
+.warn {
+  margin: 16px 0;
+  padding: 14px 18px;
+  border: 1px solid #f1d4a5;
+  border-left: 4px solid #e2a33a;
+  border-radius: 8px;
+  background: #fff9ef;
+}
+@media (max-width: 720px) {
+  .container { padding: 24px 16px; }
+  pre { font-size: 12px; padding: 12px 14px; }
+  table { font-size: .84em; }
+}
+</style>
+</head>
+<body>
+<div class="container">
+
+<h1>DeepAgents MCP 文件代理方案</h1>
+<p class="subtitle">以图片处理 demo 为例：主 LLM 使用真实 MCP schema，但只传 <code>@file</code> 或路径；文件内容由 middleware 在工具执行前后完成转换。</p>
+
+<nav class="toc">
+  <h2>目录</h2>
+  <ul>
+    <li><a href="#goal">一、目标与当前结论</a></li>
+    <li><a href="#flow">二、当前运行时方案流程</a></li>
+    <li><a href="#files">三、代码文件职责</a></li>
+    <li><a href="#security">四、文件内容隔离边界</a></li>
+    <li><a href="#tools">五、Demo 工具能力</a></li>
+    <li><a href="#run">六、安装与运行</a></li>
+    <li><a href="#package">七、对外交付注意事项</a></li>
+    <li><a href="#compare">八、与旧方案的区别</a></li>
+  </ul>
+</nav>
+
+<h2 id="goal">一、目标与当前结论</h2>
+
+<p>本 demo 的目标是：让 DeepAgents 可以直接接入真实 MCP tools，即使工具 schema 中存在 <code>image_base64</code>、<code>pdf_base64</code>、<code>text_base64</code>、<code>file_content</code> 等文件内容参数，也不让真实文件内容进入主 LLM 上下文。</p>
+
+<div class="ok">
+  <strong>当前结论：</strong>项目已改为运行时文件代理方案。启动阶段不再额外调用分类 LLM，也不再改写工具参数名。主 LLM 看到真实 MCP schema，但只被允许传 <code>@file:...</code> handle 或本地路径；middleware 在工具执行前把 handle/path 转成 base64，在工具返回后把输出 base64 落盘成路径。
+</div>
+
+<h2 id="flow">二、当前运行时方案流程</h2>
+
+<pre><code>用户上传/选择 test.png
+  ↓
+后端注册文件 handle
+  @file:test_png -> samples/test.png
+  ↓
+DeepAgents 启动
+  连接真实 MCP servers
+  获取原始 tool schema
+  不做启动前参数分类
+  不改写 schema
+  ↓
+主 LLM 收到
+  用户需求
+  + 原始 MCP tool schema
+  + 文件 handle 元信息
+  + 规则：文件内容参数传 @file/path，不传 base64
+  ↓
+LLM 生成 tool call
+  {"image_base64": "@file:test_png", "target_format": "jpeg"}
+  ↓
+FileProxyInterceptor 调用前拦截
+  拒绝模型生成的大段 base64
+  @file:test_png -> 真实图片 base64
+  ↓
+真实 MCP tool 执行
+  convert_format(image_base64="...", target_format="jpeg")
+  ↓
+FileProxyInterceptor 调用后拦截
+  output_base64 -> outputs/deepagents-middleware/output_base64_xxx.jpeg
+  ↓
+主 LLM 收到
+  输出路径、格式、大小等小结果</code></pre>
+
+<blockquote>
+  这个方案的关键不是让 LLM 自己保密，而是让上下文里根本没有真实文件内容；真实文件内容只在 middleware 到真实 MCP tool 的执行链路中短暂出现。
+</blockquote>
+
+<h2 id="files">三、代码文件职责</h2>
+
+<table>
+<thead>
+<tr><th>文件</th><th>职责</th></tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>agent_app.py</code></td>
+  <td>DeepAgents 入口。注册 demo 文件 <code>@file:test_png</code>，连接 MCP servers，挂载 <code>FileProxyInterceptor</code>，并把文件 handle 规则写入 system prompt。</td>
+</tr>
+<tr>
+  <td><code>middleware.py</code></td>
+  <td>MCP tool 调用拦截器。调用前拒绝大段 base64、注入文件内容；调用后清洗结果，把 base64 输出落盘。</td>
+</tr>
+<tr>
+  <td><code>file_inject_engine.py</code></td>
+  <td>文件代理转换引擎。维护 <code>@file</code> handle，生成文件元信息 prompt，执行 <code>@file/path -> base64</code> 和 <code>base64 -> output path</code>。</td>
+</tr>
+<tr>
+  <td><code>imgconv_server.py</code></td>
+  <td>图片处理 MCP server，真实接收 base64 输入，基于 Pillow 实现格式转换、缩放、压缩、旋转。</td>
+</tr>
+<tr>
+  <td><code>txt_server.py</code></td>
+  <td>文本处理 MCP server，接收文本 base64，提供统计、模拟翻译、拆分等 demo 工具。</td>
+</tr>
+<tr>
+  <td><code>pdf_server.py</code></td>
+  <td>PDF demo MCP server，提供压缩、提取、合并等模拟能力。</td>
+</tr>
+<tr>
+  <td><code>utils_server.py</code></td>
+  <td>纯计算/校验类 MCP server，不涉及文件内容，用来验证非文件工具可以混合接入。</td>
+</tr>
+<tr>
+  <td><code>param_classifier.py</code></td>
+  <td>旧方案遗留模块：用于启动前参数分类。当前主流程不再调用，保留用于对比或后续实验。</td>
+</tr>
+</tbody>
+</table>
+
+<h2 id="security">四、文件内容隔离边界</h2>
+
+<h3>4.1 输入侧</h3>
+
+<p>主 LLM 只能看到文件元信息：</p>
+
+<pre><code>- @file:test_png: test.png, image/png, 138000 bytes</code></pre>
+
+<p>当它调用真实 MCP tool 时，应该生成：</p>
+
+<pre><code class="language-json">{
+  "image_base64": "@file:test_png",
+  "target_format": "jpeg"
+}</code></pre>
+
+<p><code>FileProxyInterceptor</code> 会在工具执行前调用 <code>inject_runtime_file_refs</code>，将 <code>@file:test_png</code> 替换成真实 base64。这个替换结果不会作为 LLM 消息出现。</p>
+
+<h3>4.2 防止 LLM 直接塞 base64</h3>
+
+<p>如果主 LLM 生成的 tool call 中已经包含大段 base64，middleware 会拒绝执行：</p>
+
+<pre><code>工具调用参数中检测到大段 base64/文件内容。
+请改用 @file:... 引用或本地文件路径。</code></pre>
+
+<p>因此，prompt 是第一层约束，middleware 是真正的强制边界。</p>
+
+<h3>4.3 输出侧</h3>
+
+<p>真实 MCP tool 可能返回：</p>
+
+<pre><code class="language-json">{
+  "output_base64": "...converted image base64...",
+  "original_format": "png",
+  "target_format": "jpeg"
+}</code></pre>
+
+<p>middleware 会在结果进入 LLM 之前调用 <code>extract_unannotated_base64</code>，把大段 base64 解码并保存到输出目录，然后将字段值替换成路径：</p>
+
+<pre><code class="language-json">{
+  "output_base64": "outputs/deepagents-middleware/output_base64_xxx.jpeg",
+  "original_format": "png",
+  "target_format": "jpeg"
+}</code></pre>
+
+<h2 id="tools">五、Demo 工具能力</h2>
+
+<table>
+<thead>
+<tr><th>Server</th><th>Tools</th><th>说明</th></tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>imgconv</code></td>
+  <td><code>convert_format</code>, <code>resize_image</code>, <code>compress_image</code>, <code>rotate_image</code></td>
+  <td>真实图片处理，基于 Pillow。</td>
+</tr>
+<tr>
+  <td><code>txtproc</code></td>
+  <td><code>count_words</code>, <code>translate_text</code>, <code>split_chapters</code></td>
+  <td>文本统计和拆分为真实逻辑；翻译是 demo 模拟。</td>
+</tr>
+<tr>
+  <td><code>pdfproc</code></td>
+  <td><code>compress_pdf</code>, <code>extract_text</code>, <code>merge_pdfs</code></td>
+  <td>PDF 处理为 demo/fake 实现，用于验证文件输入输出链路。</td>
+</tr>
+<tr>
+  <td><code>utils</code></td>
+  <td><code>estimate_output_size</code>, <code>batch_cost_calculator</code>, <code>validate_params</code></td>
+  <td>非文件类工具，用于验证普通工具不受文件代理影响。</td>
+</tr>
+</tbody>
+</table>
+
+<h2 id="run">六、安装与运行</h2>
+
+<h3>6.1 环境准备</h3>
+
+<pre><code class="language-bash">cd img_transfer_demo
+python3.11 -m pip install -r deepagents-middleware/requirements.txt
+cp .env.example .env</code></pre>
+
+<p>然后在 <code>.env</code> 中填写自己的 API Key：</p>
+
+<pre><code>OPENAI_API_KEY=your_api_key_here
+OPENAI_BASE_URL=https://api.deepseek.com
+OPENAI_MODEL=deepseek-v4-pro</code></pre>
+
+<h3>6.2 启动 DeepAgents demo</h3>
+
+<pre><code class="language-bash">python3.11 deepagents-middleware/agent_app.py</code></pre>
+
+<p>示例输入：</p>
+
+<pre><code>把 test.png 转换成 jpeg 格式，并告诉我输出路径、格式和大小。</code></pre>
+
+<p>当前 demo 启动时默认注册：</p>
+
+<pre><code>@file:test_png -> samples/test.png</code></pre>
+
+<h2 id="package">七、对外交付注意事项</h2>
+
+<p>对外发包时应包含源码、样例输入、requirements、方案文档和 <code>.env.example</code>，但不应包含真实密钥和运行过程文件。</p>
+
+<table>
+<thead>
+<tr><th>应包含</th><th>不应包含</th></tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>deepagents-middleware/</code>, <code>Claude-agent-Hook-first/</code>, <code>samples/</code>, <code>.env.example</code></td>
+  <td><code>.env</code>, <code>outputs/</code> 中的结果文件, <code>__pycache__/</code>, <code>*.pyc</code>, <code>.DS_Store</code></td>
+</tr>
+</tbody>
+</table>
+
+<div class="warn">
+  <strong>注意：</strong><code>.env.example</code> 只能放占位符，不能放真实 API Key。接收方需要复制为 <code>.env</code> 后自行填写。
+</div>
+
+<h2 id="compare">八、与旧方案的区别</h2>
+
+<table>
+<thead>
+<tr><th>维度</th><th>旧方案：启动前分类 + schema 改写</th><th>当前方案：运行时 handle + middleware</th></tr>
+</thead>
+<tbody>
+<tr>
+  <td>LLM 看到的 schema</td>
+  <td>改写后的路径参数，例如 <code>image_path</code>。</td>
+  <td>真实 MCP schema，例如 <code>image_base64</code>。</td>
+</tr>
+<tr>
+  <td>文件参数识别</td>
+  <td>启动前单独调用分类 LLM/规则，结果写入缓存。</td>
+  <td>主 LLM 在正常任务中根据原始 schema 和 prompt 判断，middleware 做强兜底。</td>
+</tr>
+<tr>
+  <td>接口改造</td>
+  <td>改工具参数名和描述。</td>
+  <td>不改工具参数名和描述。</td>
+</tr>
+<tr>
+  <td>安全边界</td>
+  <td>schema 层提前变成路径工具，middleware 转换。</td>
+  <td>tool call 执行前拦截，拒绝大段 base64，运行时注入真实内容。</td>
+</tr>
+<tr>
+  <td>优点</td>
+  <td>LLM 可见接口更干净，天然使用路径。</td>
+  <td>接入更动态，不需要启动前额外分类调用。</td>
+</tr>
+<tr>
+  <td>代价</td>
+  <td>需要分类、缓存和 schema 改写维护。</td>
+  <td>更依赖 prompt 让 LLM 传 <code>@file</code>，必须依靠 middleware 做强制校验。</td>
+</tr>
+</tbody>
+</table>
+
+<blockquote>
+  简单说：旧方案是“把工具包装成路径工具再交给 LLM”；当前方案是“让 LLM 使用真实工具 schema，但只能传文件引用，真实内容由 middleware 在执行瞬间注入”。
+</blockquote>
+
+</div>
+</body>
+</html>

@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Claude Agent SDK Hook-first 文件代理方案</title>
+<style>
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  font-size: 15px;
+  line-height: 1.85;
+  color: #26352f;
+  background: #f6f8f7;
+}
+.container {
+  max-width: 960px;
+  margin: 0 auto;
+  min-height: 100vh;
+  padding: 48px 34px 72px;
+  background: #fff;
+  box-shadow: 0 0 28px rgba(0,0,0,.04);
+}
+h1 { margin: 0 0 10px; color: #163521; font-size: 2em; line-height: 1.35; }
+.subtitle { margin: 0 0 28px; color: #55735e; }
+.toc {
+  margin: 0 0 32px;
+  padding: 20px 26px;
+  background: #f5faf5;
+  border: 1px solid #cfe8d1;
+  border-radius: 8px;
+}
+.toc h2 { margin: 0 0 10px; padding: 0; border: 0; font-size: 1.1em; color: #2e7d32; }
+.toc ul { margin: 0; padding-left: 22px; }
+.toc a { color: #2e5a3e; text-decoration: none; border-bottom: 1px dotted #a5d6a7; }
+h2 {
+  margin: 42px 0 16px;
+  padding-bottom: 8px;
+  color: #1a3c2a;
+  font-size: 1.5em;
+  border-bottom: 2px solid #c8e6c9;
+}
+h3 { margin: 28px 0 10px; color: #2e5a3e; font-size: 1.15em; }
+h3::before { content: "▸ "; color: #66bb6a; }
+p { margin: 10px 0; }
+ul, ol { margin: 10px 0; padding-left: 24px; }
+li { margin: 5px 0; }
+code {
+  font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
+  font-size: .9em;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #eef5ef;
+  color: #2e7d32;
+}
+pre {
+  margin: 14px 0;
+  padding: 16px 20px;
+  overflow-x: auto;
+  border-left: 4px solid #66bb6a;
+  border-radius: 6px;
+  background: #e8f5e9;
+  color: #1d3323;
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+pre code { padding: 0; background: transparent; color: inherit; }
+table {
+  width: 100%;
+  margin: 16px 0 22px;
+  border-collapse: collapse;
+  border: 1px solid #c8e6c9;
+  font-size: .93em;
+}
+th { padding: 10px 14px; background: #66bb6a; color: #fff; text-align: left; }
+td { padding: 10px 14px; border-bottom: 1px solid #e8f0e8; vertical-align: top; }
+tr:nth-child(even) td { background: #f6fbf6; }
+blockquote {
+  margin: 14px 0;
+  padding: 10px 18px;
+  border-left: 3px solid #a5d6a7;
+  border-radius: 0 6px 6px 0;
+  background: #f1f8e9;
+  color: #46654c;
+}
+.ok {
+  margin: 16px 0;
+  padding: 14px 18px;
+  border: 1px solid #cfe8d1;
+  border-left: 4px solid #66bb6a;
+  border-radius: 8px;
+  background: #f7fbf7;
+}
+.warn {
+  margin: 16px 0;
+  padding: 14px 18px;
+  border: 1px solid #f1d4a5;
+  border-left: 4px solid #e2a33a;
+  border-radius: 8px;
+  background: #fff9ef;
+}
+@media (max-width: 720px) {
+  .container { padding: 24px 16px; }
+  pre { font-size: 12px; padding: 12px 14px; }
+  table { font-size: .84em; }
+}
+</style>
+</head>
+<body>
+<div class="container">
+
+<h1>Claude Agent SDK Hook-first 文件代理方案</h1>
+<p class="subtitle">以图片处理 demo 为例：输入侧用 Claude hooks 注入文件内容，输出侧由 MCP server 保存文件并返回 <code>file_id</code> 元数据。</p>
+
+<nav class="toc">
+  <h2>目录</h2>
+  <ul>
+    <li><a href="#goal">一、目标与结论</a></li>
+    <li><a href="#flow">二、当前方案流程</a></li>
+    <li><a href="#files">三、代码文件职责</a></li>
+    <li><a href="#failed">四、为什么不只用 PostToolUse</a></li>
+    <li><a href="#run">五、安装与运行</a></li>
+    <li><a href="#compare">六、与 DeepAgents 方案对比</a></li>
+  </ul>
+</nav>
+
+<h2 id="goal">一、目标与结论</h2>
+
+<p>本方案研究的是：在 Claude Agent SDK 中直接接入 MCP tool，并避免输入/输出文件内容进入主 LLM 上下文。以图片格式转换为例，真实 MCP tool 仍然接收 <code>image_base64</code>，但主 LLM 只传 <code>@file:test_png</code>；工具输出不返回 <code>output_base64</code>，而是返回 <code>file_id</code>、文件名、MIME、大小等元数据。</p>
+
+<div class="ok">
+  <strong>当前结论：</strong>输入侧适合使用 <code>UserPromptSubmit</code> + <code>PreToolUse</code> hook；输出侧不依赖 <code>PostToolUse</code> 清洗大结果，而是让 MCP server/后端保存文件并返回 <code>file_id</code>。
+</div>
+
+<h2 id="flow">二、当前方案流程</h2>
+
+<pre><code>用户上传/选择 test.png
+  ↓
+应用侧注册文件 handle
+  @file:test_png -> samples/test.png
+  ↓
+UserPromptSubmit
+  向主 LLM 注入可用文件 handle 和规则
+  ↓
+主 LLM 看到真实 MCP schema
+  convert_format(image_base64, target_format)
+  ↓
+主 LLM 生成 tool call
+  {"image_base64": "@file:test_png", "target_format": "jpeg"}
+  ↓
+PreToolUse
+  "@file:test_png" -> 真实图片 base64
+  ↓
+MCP server 执行图片转换
+  ↓
+MCP server 保存输出文件
+  outputs/Claude-agent-Hook-first/files/converted_file_xxx.jpeg
+  ↓
+返回给主 LLM
+  {
+    "output_file": {
+      "file_id": "file_xxx",
+      "filename": "converted_file_xxx.jpeg",
+      "mime_type": "image/jpeg",
+      "size": 105728
+    }
+  }
+  ↓
+应用后端
+  file_id -> 下载 URL</code></pre>
+
+<blockquote>
+  输入文件内容只在 <code>PreToolUse</code> 到 MCP tool 的执行链路中出现；输出文件内容不返回给主 LLM，而是由后端通过 <code>file_id</code> 提供下载。
+</blockquote>
+
+<h2 id="files">三、代码文件职责</h2>
+
+<table>
+<thead>
+<tr><th>文件</th><th>职责</th></tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>agent_app.py</code></td>
+  <td>Claude Agent SDK 入口；配置 MCP server、allowed tools、禁用文件系统类工具，并注册 <code>UserPromptSubmit</code> 与 <code>PreToolUse</code> hooks。</td>
+</tr>
+<tr>
+  <td><code>file_registry.py</code></td>
+  <td>维护 <code>@file</code> handle 到本地文件路径的映射，并生成模型可见的文件元信息。</td>
+</tr>
+<tr>
+  <td><code>hook_file_proxy.py</code></td>
+  <td>实现 hook 逻辑：用户 prompt 注入文件 handle，上工具前把 <code>@file</code> 替换成 base64。</td>
+</tr>
+<tr>
+  <td><code>imgconv_file_id_server.py</code></td>
+  <td>图片处理 MCP server；输入接收 base64，输出保存为文件并返回 <code>file_id</code> 元数据。</td>
+</tr>
+<tr>
+  <td><code>file_store.py</code></td>
+  <td>本地文件存储 demo，维护 <code>file_id</code>、文件名、MIME、大小、下载 URL 和内部路径。</td>
+</tr>
+<tr>
+  <td><code>resolve_file_backend.py</code></td>
+  <td>后端侧 <code>file_id</code> 解析示例，不暴露为 MCP tool。</td>
+</tr>
+</tbody>
+</table>
+
+<h2 id="failed">四、为什么不只用 PostToolUse</h2>
+
+<p>最初可以设想用 <code>PostToolUse</code> 在工具执行后把 <code>output_base64</code> 写成路径，再返回给主 LLM。但对于很大的 MCP tool result，Claude SDK/CLI 可能先触发大结果保护；这时原始大结果会被运行时保存到内部 tool-results 文件，主 LLM 看到的是大结果错误提示，而不是我们期望的清洗后结果。</p>
+
+<div class="warn">
+  <strong>因此：</strong><code>PostToolUse</code> 可以作为普通结果清洗点，但不适合作为“大文件输出一定不进 LLM”的安全边界。可靠做法是让 MCP server 或后端从源头就不返回文件内容，只返回 <code>file_id</code>。
+</div>
+
+<h2 id="run">五、安装与运行</h2>
+
+<pre><code class="language-bash">cd img_transfer_demo
+python3.11 -m pip install -r Claude-agent-Hook-first/requirements.txt
+python3.11 Claude-agent-Hook-first/agent_app.py</code></pre>
+
+<p>后端解析 <code>file_id</code> 的示例：</p>
+
+<pre><code class="language-bash">python3.11 Claude-agent-Hook-first/resolve_file_backend.py file_xxxxxxxxxxxx</code></pre>
+
+<h2 id="compare">六、与 DeepAgents 方案对比</h2>
+
+<table>
+<thead>
+<tr><th>维度</th><th>Claude Hook-first</th><th>DeepAgents middleware</th></tr>
+</thead>
+<tbody>
+<tr>
+  <td>输入侧</td>
+  <td>通过 <code>UserPromptSubmit</code> 暴露 <code>@file</code>，通过 <code>PreToolUse</code> 注入 base64。</td>
+  <td>通过 system prompt 暴露 <code>@file</code>，通过 MCP interceptor 注入 base64。</td>
+</tr>
+<tr>
+  <td>LLM 看到的 schema</td>
+  <td>真实 MCP schema。</td>
+  <td>真实 MCP schema。</td>
+</tr>
+<tr>
+  <td>输出侧</td>
+  <td>MCP server/后端保存文件并返回 <code>file_id</code>。</td>
+  <td>middleware 在 tool result 返回给 LLM 前把 base64 落盘成路径。</td>
+</tr>
+<tr>
+  <td>安全边界</td>
+  <td>输入边界在 hook，输出边界在 MCP server/后端。</td>
+  <td>输入和输出边界都在 MCP interceptor/middleware。</td>
+</tr>
+<tr>
+  <td>适用性</td>
+  <td>适合 Claude Agent SDK 内的 hook-first 验证；输出侧需要工具或后端遵守 <code>file_id</code> 契约。</td>
+  <td>更接近通用 agent 侧文件代理层，可继续演进为 File Proxy Gateway。</td>
+</tr>
+</tbody>
+</table>
+
+</div>
+</body>
+</html>
