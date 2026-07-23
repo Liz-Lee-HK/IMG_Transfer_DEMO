@@ -1,61 +1,90 @@
 # img_transfer_demo
 
-This repository contains two MCP file-proxy agent demos:
+四种 Agent Harness 的文件传输优化机制 Demo，统一任务：PNG → JPEG。
 
-- `deepagents-middleware/`: DeepAgents runtime file proxy. The main LLM sees raw MCP tool schemas and short file handles such as `@file:test_png`; middleware injects file content only when the MCP tool is executed.
-- `Claude-agent-Hook-first/`: Claude Agent SDK hook-first demo. Input file handles are injected by hooks, and output files are returned as `file_id` metadata.
+## 方案
 
-Shared paths:
+| 方案 | 目录 | 语言 | 拦截位置 |
+|------|------|------|----------|
+| DeepAgents | `deepagents-middleware/` | Python | MCP Tool Interceptor |
+| Claude Agent SDK | `Claude-agent-Hook-first/` | Python | PreToolUse / PostToolUse Hooks |
+| OpenAI Agents SDK | `openai-agents-file-proxy/` | Python | MCPServer Wrapper + call_model_input_filter |
+| Pi Coding Agent | `pi-file-proxy/` | TypeScript | Extension Lifecycle (tool_call / tool_result) |
 
-- `samples/`: sample input files
-- `outputs/`: runtime outputs, intentionally empty in the release package except `.gitkeep`
-- `.env.example`: environment template. Copy it to `.env` and fill your own API key.
+每个方案都实现了相同的核心链路：LLM 只处理 `@file:` 短引用，Harness 在工具执行边界完成引用 ↔ 文件正文的转换，工具本身不修改。
 
-## Setup
+## 目录结构
 
-Use Python 3.11.
+```
+img_transfer_demo/
+├── samples/                           # 测试样本
+│   ├── test.png                       # 138,000-byte PNG
+│   ├── test.txt
+│   └── test.pdf
+├── outputs/                           # 运行时输出 (gitignored)
+├── deepagents-middleware/             # DeepAgents MCP Interceptor 方案
+├── Claude-agent-Hook-first/           # Claude Agent SDK Hook-first 方案
+├── openai-agents-file-proxy/          # OpenAI Agents SDK MCP Wrapper 方案
+├── pi-file-proxy/                     # Pi Coding Agent Extension 方案
+├── .env.example                       # 环境变量模板
+├── Agent_Harness_文件传输优化调研报告.md   # 详细架构对比报告
+└── Agent_Harness_文件传输优化调研报告.html # HTML 导出版
+```
+
+## 快速开始
 
 ```bash
 cd img_transfer_demo
 cp .env.example .env
+# 编辑 .env，填入 API Key
 ```
 
-Edit `.env`:
-
-```bash
-OPENAI_API_KEY=your_api_key_here
-OPENAI_BASE_URL=https://api.deepseek.com
-OPENAI_MODEL=deepseek-v4-pro
-```
-
-Install dependencies for the demo you want to run:
+### DeepAgents
 
 ```bash
 python3.11 -m pip install -r deepagents-middleware/requirements.txt
-python3.11 -m pip install -r Claude-agent-Hook-first/requirements.txt
-```
-
-## Run DeepAgents Demo
-
-```bash
 python3.11 deepagents-middleware/agent_app.py
 ```
 
-Example prompt:
-
-```text
-把 test.png 转换成 jpeg 格式，并告诉我输出路径、格式和大小。
-```
-
-## Run Claude Agent SDK Demo
+### Claude Agent SDK
 
 ```bash
+python3.11 -m pip install -r Claude-agent-Hook-first/requirements.txt
 python3.11 Claude-agent-Hook-first/agent_app.py
 ```
 
-The Claude demo requires `claude-agent-sdk` and a working Claude Agent SDK/CLI environment.
+### OpenAI Agents SDK
 
-## Release Notes
+```bash
+python3.11 -m pip install -r openai-agents-file-proxy/requirements.txt
+python3.11 openai-agents-file-proxy/demo/agent_app.py
+```
 
-Do not share `.env`, `outputs/`, `__pycache__/`, `*.pyc`, or `.DS_Store`.
-The release package should contain source code, sample files, requirements, documentation, and `.env.example` only.
+### Pi Coding Agent
+
+```bash
+cd pi-file-proxy
+nvm use 22
+npm install
+npm run demo
+```
+
+## 验证
+
+```bash
+# Claude Hook 核心链路模拟
+python3.11 Claude-agent-Hook-first/simulate_hook_flow.py
+
+# OpenAI Agents SDK 测试
+cd openai-agents-file-proxy
+python3.11 -m pytest -q
+
+# Pi 测试
+cd pi-file-proxy
+npm run typecheck
+npm test
+```
+
+## 报告
+
+详细架构对比见 [Agent_Harness_文件传输优化调研报告](Agent_Harness_文件传输优化调研报告.md)。
