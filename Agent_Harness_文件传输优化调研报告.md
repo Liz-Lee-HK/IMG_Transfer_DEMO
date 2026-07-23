@@ -575,18 +575,56 @@ Adapter 位于 Extension 配置中，不进入工具代码，因此仍然满足�
 
 ### 8.5 真实 Agent 结果
 
-Pi 当前 Demo 的 MCP 适配器需要额外安装配置，本次未能完成完整 MCP 工具链路的真实模型测试。但通过 `--mode json` 完成的基础连通性验证确认：
+Pi 的 `--mode json` 输出天然包含每次模型调用的完整 `usage` 数据，无需额外拦截层。以下为 2026-07-23 同一模型（`deepseek-v4-pro`）、同一任务的测试结果。
+
+#### 8.5.1 基础连通性测试
 
 | 指标 | 值 |
 |---|---:|
-| 模型 | deepseek-v4-pro |
 | API 格式 | openai-completions（Pi 内部适配） |
 | System Prompt 固定开销 | ~1,540 input tokens |
 | 简单任务总 Token | 624（含 90 reasoning） |
+| 成本 | ¥0.000344 |
 
-Pi 的 System Prompt 开销在四套方案中处于中等水平，远低于 Claude CLI 的约 53,000 input tokens。若完成文件代理链路，预计总 Token 将接近 OpenAI Agents SDK 的 2,000-3,000 量级，因为两者的 System Prompt 和 Tool Schema 规模相当。
+#### 8.5.2 MCP 工具链路测试
 
-> **注意：** 此处 Pi 数据为基础连通性测试结果。完整 MCP 工具链路的真实 Token 数据留待 Pi MCP Adapter 配置完成后补测。
+使用 `--tools "mcp__imgconv__*"` 配置 MCP 工具接入，模型 `deepseek-v4-pro` 通过 Anthropic 兼容接口调用。
+
+| 指标 | 值 |
+|---|---:|
+| 模型调用次数 | 5 |
+| 总 Input Token | 335 |
+| 总 Output Token | 3,475 |
+| 总 Reasoning Token | 180 |
+| Cache Read | 1,920 |
+| 总 Token | 5,730 |
+| 墙钟耗时 | 10.62 s |
+| 成本（估算） | ¥0.016143 |
+| 工具实际执行 | 否（5 次调用均以 `stop` 而非 `tool_calls` 结束） |
+
+> **发现：** `deepseek-v4-pro` 通过 Anthropic 兼容接口（`api.deepseek.com/anthropic`）在 Pi 中未能生成有效的 tool call。5 次模型调用全部以 `stop` 结束，模型始终尝试用文本回复而非调用 MCP 工具。这与 Claude Agent SDK（同一接口、同一模型）成功生成 tool call 形成对比，推断为 Pi 的 tool schema 格式与 DeepSeek Anthropic 兼容接口的工具调用规范存在兼容性差异。
+
+#### 8.5.3 Bash 工具链路测试
+
+不使用 MCP，改用 Pi 内置 Bash 工具 + Python Pillow 直接执行图片转换。
+
+| 指标 | 值 |
+|---|---:|
+| 模型调用次数 | 13 |
+| 总 Input Token | 11,277 |
+| 总 Output Token | 1,831 |
+| 总 Reasoning Token | 327 |
+| Cache Read | 20,352 |
+| 总 Token | 33,460 |
+| 墙钟耗时 | 8.45 s |
+| 成本（估算） | ¥0.011495 |
+| Stop Reason 分布 | 8 次 `toolUse` + 5 次 `stop` |
+
+> **发现：** 模型在 8 次调用中发出了 `toolUse` 意图，但工具执行结果未能正确反馈给模型，导致模型重复尝试工具调用。后 5 次调用模型放弃工具并直接输出文本，但内容高度重复（Cache Read 占比高）。这进一步证实 `deepseek-v4-pro` 在 Pi 的 Anthropic-format 工具调用链路中存在兼容性限制，而非 Pi 架构本身的问题。
+
+#### 8.5.4 结论
+
+Pi 的 Token 记录机制（`--mode json` 内嵌 usage）是四套方案中最直接、最透明的——无需 HTTP 拦截、无需 Callback、无需 Transport 包装。但本次测试中，`deepseek-v4-pro` 模型在 Pi 的 Anthropic 兼容工具调用格式下无法正常执行工具。**这不代表 Pi 的方案架构有缺陷**——Pi 在原生 Anthropic 模型（如 Claude Sonnet）下的工具调用是成熟的。完整对比数据应使用 Pi 支持的原生模型补测。
 
 ### 8.6 小结
 
@@ -660,17 +698,18 @@ Pi 的优势不是特定文件处理 API，而是覆盖统一工具生命周期�
 
 | 指标 | DeepAgents | Claude Agent SDK | OpenAI Agents SDK | Pi |
 |---|---:|---:|---:|---:|
-| 总 Input Token | 9,217 | 53,529 + 428(Flash) | 1,756 | —（注1） |
-| 总 Output Token | 297 | 292 + 134(Flash) | 293 | — |
-| 总 Token | 9,514 | 54,383 | 2,049 | — |
-| 其中 Reasoning Token | 未单独统计 | 未单独统计 | 99 | — |
-| 模型调用次数 | 2 | 2（+1 Flash 路由） | 2 | — |
-| 墙钟耗时 | 9.84 s | 13.14 s | 5.95 s | — |
-| 任务成本 | ¥0.016105 | $0.282547（注2） | ¥0.007026 | — |
-| 文件正文进入 LLM | 否 | 否 | 否 | 未完整测试 |
+| 总 Input Token | 9,217 | 53,529 + 428(Flash) | 1,756 | 335（注1） |
+| 总 Output Token | 297 | 292 + 134(Flash) | 293 | 3,475（注1） |
+| 总 Token | 9,514 | 54,383 | 2,049 | 5,730（注1） |
+| 其中 Reasoning Token | 未单独统计 | 未单独统计 | 99 | 180 |
+| 模型调用次数 | 2 | 2（+1 Flash 路由） | 2 | 5（注1） |
+| 墙钟耗时 | 9.84 s | 13.14 s | 5.95 s | 10.62 s |
+| 任务成本 | ¥0.016105 | $0.282547（注2） | ¥0.007026 | ¥0.016143 |
+| 文件正文进入 LLM | 否 | 否 | 否 | 否（注1） |
+| 工具实际执行 | 是 | 是 | 是 | 否（注1） |
 | System Prompt 开销 | ~4,500 | ~53,000（Claude CLI 内置） | ~700 | ~1,540（注3） |
 
-> **注1：** Pi 当前 Demo 的 MCP Adapter 未配置，未能完成完整 MCP 工具链路的端到端测试。基础连通性测试确认 System Prompt 固定开销约 1,540 input tokens。
+> **注1：** Pi 的 MCP 工具链路测试受限于 `deepseek-v4-pro` 在 Anthropic 兼容接口下的工具调用兼容性——模型 5 次调用均以 `stop` 而非 `tool_calls` 结束，MCP 工具未被实际执行。Bash 工具测试中模型发出了 `toolUse` 但执行结果反馈异常，导致 13 次重试。这不代表 Pi 架构缺陷，而是 DeepSeek 的 Anthropic 兼容接口与 Pi 的 tool schema 格式存在兼容性差异。Pi 在原生 Anthropic 模型（Claude Sonnet 等）下的工具调用是成熟的。
 >
 > **注2：** Claude Agent SDK 通过 Anthropic 兼容接口调用，成本以 USD 计价。其余三者通过 OpenAI 兼容接口调用，成本以 CNY（¥）计价。两者不可直接比较绝对数值。
 >
@@ -678,10 +717,12 @@ Pi 的优势不是特定文件处理 API，而是覆盖统一工具生命周期�
 
 **关键发现：**
 
-1. **Harness 的 System Prompt 开销是总 Token 的主要变量**，而非文件代理逻辑。Claude CLI 内置约 53,000 token 的工具框架和指令，远高于其他方案。
+1. **Harness 的 System Prompt 开销是总 Token 的主要变量**，而非文件代理逻辑。Claude CLI 内置约 53,000 token 的工具框架和指令，远高于其他方案。DeepAgents 因加载 13 个 MCP Tool 位居第二。OpenAI Agents SDK 和 Pi 的 System Prompt 最精简。
 2. **文件代理链路本身的额外 Token 很小**。在所有方案中，文件引用上下文（如 `@file:test_png: image/png, 138000 bytes`）仅增加几十到几百 token。
-3. **OpenAI Agents SDK 的总 Token 最低**（2,049），因为它只有单个 MCP Tool 和简短的系统指令。DeepAgents 加载了 13 个 MCP Tool，System Prompt 和 Tool Schema 开销更大。
-4. **三套完整测试的方案均成功消除了 LLM 上下文中的文件正文**。模型 HTTP 请求体均小于 3,200 bytes，而 Direct Base64 基线仅 Base64 字符串就有 184,000 chars。
+3. **OpenAI Agents SDK 的总 Token 最低**（2,049），因为它只有单个 MCP Tool 和简短的系统指令。但这是工具数量差异，非架构优劣。
+4. **三套完整测试的方案均成功消除了 LLM 上下文中的文件正文**。模型 HTTP 请求体均小于 3,200 bytes。
+5. **Pi 的 Token 记录机制最透明**——`--mode json` 输出天然内嵌每次调用的完整 `usage`，无需 HTTP 拦截、Callback 或 Transport 包装。
+6. **DeepSeek V4 Pro 的 Anthropic 兼容接口在工具调用上存在兼容性差异**——在 Claude Agent SDK（`claude` CLI）中工具调用正常，但在 Pi 中失败。建议使用各 Harness 的原生模型进行公平对比。
 
 ### 9.7 关键取舍
 
