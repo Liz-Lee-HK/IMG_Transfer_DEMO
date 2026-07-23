@@ -1,0 +1,16 @@
+{
+  "settings": {
+    "directTools": true,
+    "outputGuard": false
+  },
+  "mcpServers": {
+    "imgconv": {
+      "command": "python3.11",
+      "args": [
+        "deepagents-middleware/imgconv_server.py"
+      ],
+      "lifecycle": "eager",
+      "directTools": true
+    }
+  }
+}

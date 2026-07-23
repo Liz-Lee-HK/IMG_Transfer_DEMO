@@ -1,0 +1,38 @@
+{
+  "name": "pi-file-proxy",
+  "version": "0.1.0",
+  "description": "Transparent file-reference proxy hooks for Pi agents and arbitrary tools",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:unit": "vitest run tests/registry.test.ts tests/input-transform.test.ts tests/output-transform.test.ts tests/context-guard.test.ts tests/pi-lifecycle.test.ts",
+    "test:integration": "vitest run tests/imgconv.integration.test.ts",
+    "demo": "tsx demo/agent-app.ts"
+  },
+  "engines": {
+    "node": ">=22.19"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "^0.80.7",
+    "@earendil-works/pi-coding-agent": "^0.80.7",
+    "@earendil-works/pi-tui": "^0.80.7"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "0.80.7",
+    "@earendil-works/pi-coding-agent": "0.80.7",
+    "@earendil-works/pi-tui": "0.80.7",
+    "@types/node": "^24.10.0",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3",
+    "vitest": "^4.0.16"
+  }
+}

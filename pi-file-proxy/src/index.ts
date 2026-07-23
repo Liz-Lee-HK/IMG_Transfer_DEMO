@@ -1,0 +1,12 @@
+export { createFileProxyExtension } from "./extension.js";
+export { default } from "./extension.js";
+export { AuditLog } from "./audit.js";
+export { loadConfig } from "./config.js";
+export { ContextGuard } from "./context-guard.js";
+export * from "./content-detector.js";
+export { FileRegistry } from "./file-registry.js";
+export { FileStore } from "./file-store.js";
+export { InputTransformer, UnsafeModelPayloadError } from "./input-transform.js";
+export { OutputTransformer } from "./output-transform.js";
+export { buildPromptContext, transformPromptFilePaths } from "./prompt-context.js";
+export type * from "./types.js";

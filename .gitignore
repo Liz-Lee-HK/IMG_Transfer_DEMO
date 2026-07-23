@@ -7,3 +7,5 @@ outputs/*
 !outputs/.gitkeep
 *.zip
 release/
+node_modules/
+*.egg-info/
