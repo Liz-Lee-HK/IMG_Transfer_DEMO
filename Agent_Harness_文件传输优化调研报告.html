@@ -1,0 +1,1270 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>四类 Agent Harness 的文件传输优化机制调研</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; max-width: 900px; margin: 0 auto; padding: 2em; line-height: 1.7; color: #24292e; }
+  h1 { border-bottom: 2px solid #e1e4e8; padding-bottom: .3em; }
+  h2 { border-bottom: 1px solid #e1e4e8; padding-bottom: .3em; margin-top: 2em; }
+  h3 { margin-top: 1.5em; }
+  table { border-collapse: collapse; width: 100%; margin: 1em 0; }
+  th, td { border: 1px solid #dfe2e5; padding: 8px 12px; text-align: left; }
+  th { background: #f6f8fa; }
+  code { background: #f6f8fa; padding: 2px 6px; border-radius: 3px; font-size: 90%; }
+  pre { background: #f6f8fa; padding: 1em; border-radius: 6px; overflow-x: auto; }
+  pre code { background: none; padding: 0; }
+  blockquote { border-left: 4px solid #dfe2e5; margin: 0; padding: 0 1em; color: #6a737d; }
+  a { color: #0366d6; }
+  hr { border: none; border-top: 1px solid #e1e4e8; margin: 2em 0; }
+</style>
+</head>
+<body>
+<h1 id="agent-harness">四类 Agent Harness 的文件传输优化机制调研</h1>
+<blockquote>
+<p>基于当前项目图片格式转换 Demo，对 DeepAgents、Claude Agent SDK、OpenAI Agents SDK 与 Pi Coding Agent 进行架构、上下文隔离、工具透明度和端到端性能比较。</p>
+</blockquote>
+<p><strong>统一任务：</strong> 将 <code>samples/test.png</code> 从 PNG 转换为 JPEG<br />
+<strong>核心目标：</strong> 文件通过文本协议传输；文件内容不进入 LLM 上下文；任意工具均可在工具侧无感接入。</p>
+<hr />
+<h2 id="1">1. 摘要与核心结论</h2>
+<h3 id="11">1.1 问题本质</h3>
+<p>当前图片 Demo 中，原始工具通过字符串参数接收 Base64 图片。如果直接让 LLM 读取并生成 Base64，会形成以下链路：</p>
+<div class="codehilite"><pre><span></span><code>文件正文 → 用户消息 → LLM → Assistant Tool Call → Tool
+                                     ↓
+LLM ← Tool Result 中的文件正文 ←──────┘
+</code></pre></div>
+
+<p>这条链路虽然全部使用文本协议，但会让文件正文多次进入模型上下文。对于本项目的 138,000-byte PNG，Base64 长度为 184,000 字符；工具返回的 105,728-byte JPEG 又会产生约 140,972 字符 Base64。文件正文会在用户消息、Tool Call、Tool Result 和下一次模型请求中重复出现，引发 Token、延迟、成本、重试和内容泄漏问题。</p>
+<p>四套方案的共同解法是把“文件控制面”和“文件数据面”分离：</p>
+<ul>
+<li>LLM 只处理短文本引用，如 <code>@file:test_png</code>。</li>
+<li>Harness 在工具真正执行前，把引用展开为工具需要的文本表示。</li>
+<li>Harness 在工具结果进入下一次模型调用前，把 Base64、Data URI、文件路径或原生媒体块外置为本地文件。</li>
+<li>工具继续接收原有参数并返回原有结果，不理解也不依赖 <code>@file</code>。</li>
+</ul>
+<h3 id="12">1.2 核心判断</h3>
+<ol>
+<li><strong>引用替代正文是主要收益来源。</strong> 将文件正文从模型上下文中移出，用短引用（如 <code>@file:test_png</code>）替代 Base64 字符串，模型只需生成几十字节的控制指令而非搬运数十万字符的文件数据。Token、延迟和重试风险均随文件正文的消除而大幅下降。</li>
+<li><strong>“任意工具无感接入”应定义为工具侧零改造，而不是代理侧零配置。</strong> 工具代码和 Schema 不变；Harness 代理层负责识别引用、选择编码、修改实参并清洗结果。对于 Base64、Data URI、UTF-8、路径、字节数组或私有对象协议，差异应由代理层 encoder/adapter 处理。</li>
+<li><strong>Claude Hooks 与 Pi Extension Events 的工具覆盖面最完整。</strong> 两者都能在统一工具生命周期上修改任意工具的输入和输出。当前 Demo 只匹配图片 MCP 工具是实现范围选择，不是 Harness 的机制限制。</li>
+<li><strong>OpenAI Agents Demo 的输出识别和最终上下文兜底最完整。</strong> 它处理 MCP 原生图片/音频、嵌套 JSON、Base64、Data URI、绝对路径、长文本、Structured Content 和 Metadata，并在每次模型调用前再次过滤。</li>
+<li><strong>DeepAgents 的拦截位置位于 MCP Tool Interceptor。</strong> 其拦截位置实际位于 <code>langchain-mcp-adapters</code> 的 MCP Tool Interceptor，而不是所有 DeepAgents 工具的统一执行边界；要满足“任意工具”目标，需要把同一代理核心扩展到 LangChain 普通 Function Tool 和其他工具执行路径。</li>
+<li><strong>Claude 当前主运行示例的 <code>file_id</code> 输出改变了 MCP Server 行为。</strong> 这能可靠控制大结果，但不满足严格的“原工具无感、原工具不改”目标。官方当前 Hooks 已支持通过 <code>updatedToolOutput</code> 替换任意工具输出，正式通用方案应优先在 Harness 侧完成外置化。</li>
+<li><strong>Pi 最接近可安装的 Harness 级通用文件代理。</strong> <code>tool_call</code> 与 <code>tool_result</code> 覆盖 Pi 的统一工具生命周期，<code>context</code> 与 <code>before_provider_request</code> 又提供两层兜底，且可作为 Pi Package 分发。</li>
+</ol>
+<h3 id="13">1.3 建议结论</h3>
+<table>
+<thead>
+<tr>
+<th>目标</th>
+<th>优先方案</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>LangChain/DeepAgents 体系内快速接入 MCP</td>
+<td>DeepAgents MCP Interceptor</td>
+</tr>
+<tr>
+<td>Claude Agent SDK 内覆盖任意工具</td>
+<td>Claude <code>PreToolUse</code> + <code>PostToolUse</code></td>
+</tr>
+<tr>
+<td>OpenAI Agents SDK 本地 MCP 的严格输出隔离</td>
+<td>MCPServer Wrapper + <code>call_model_input_filter</code></td>
+</tr>
+<tr>
+<td>Pi 中覆盖内置、扩展和 MCP 工具</td>
+<td>Pi Extension Lifecycle</td>
+</tr>
+<tr>
+<td>跨 Harness 的长期统一实现</td>
+<td>独立 File Registry + Codec Registry + Input/Output Transformer + Context Guard</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="2">2. 调研范围与统一口径</h2>
+<h3 id="21-harness">2.1 Harness 与工具边界</h3>
+<p>本报告中的 Harness 指托管模型调用、工具调度、循环执行、上下文和生命周期扩展点的 Agent 运行时。它位于 LLM 与 Tool 之间：</p>
+<div class="codehilite"><pre><span></span><code>应用/用户
+   ↓
+Agent Harness
+   ├── LLM Provider
+   ├── Tool Dispatcher
+   ├── MCP Client
+   ├── Context / Session / Trace
+   └── 文件代理扩展
+          ↓
+       任意工具
+</code></pre></div>
+
+<p>文件代理属于 Harness 执行边界，而不是业务工具。原工具只看到最终实参，不看到 <code>@file</code>，因此不需要修改工具代码。</p>
+<h3 id="22">2.2 调研对象</h3>
+<table>
+<thead>
+<tr>
+<th>对象</th>
+<th>官方定位</th>
+<th>当前项目实现</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>DeepAgents</td>
+<td>基于 LangChain/LangGraph 的 Agent Harness，提供工具、文件系统、上下文管理和子 Agent</td>
+<td><code>deepagents-middleware/</code></td>
+</tr>
+<tr>
+<td>Claude Agent SDK</td>
+<td>将 Claude Code 的工具、Agent Loop 和上下文管理作为 Python/TypeScript SDK 提供</td>
+<td><code>Claude-agent-Hook-first/</code></td>
+</tr>
+<tr>
+<td>OpenAI Agents SDK</td>
+<td>以 Agent、Runner、Tool/Handoff、Guardrail、Session 和 Trace 为核心的轻量 Agent SDK</td>
+<td><code>openai-agents-file-proxy/</code></td>
+</tr>
+<tr>
+<td>Pi Coding Agent</td>
+<td>核心最小、通过 TypeScript Extension 和 Package 扩展的终端 Coding Harness</td>
+<td><code>pi-file-proxy/</code></td>
+</tr>
+</tbody>
+</table>
+<p>官方资料：</p>
+<ul>
+<li><a href="https://docs.langchain.com/oss/python/deepagents/overview">DeepAgents Overview</a></li>
+<li><a href="https://docs.langchain.com/oss/python/langchain/mcp">LangChain MCP Tool Interceptors</a></li>
+<li><a href="https://code.claude.com/docs/en/agent-sdk/overview">Claude Agent SDK Overview</a></li>
+<li><a href="https://code.claude.com/docs/en/agent-sdk/hooks">Claude Agent SDK Hooks</a></li>
+<li><a href="https://openai.github.io/openai-agents-python/">OpenAI Agents SDK</a></li>
+<li><a href="https://openai.github.io/openai-agents-python/mcp/">OpenAI Agents SDK MCP</a></li>
+<li><a href="https://openai.github.io/openai-agents-python/ref/run_config/">OpenAI Agents SDK RunConfig</a></li>
+<li><a href="https://pi.dev/docs/latest">Pi Documentation</a></li>
+<li><a href="https://pi.dev/docs/latest/extensions">Pi Extensions</a></li>
+</ul>
+<h3 id="23">2.3 项目实际版本</h3>
+<table>
+<thead>
+<tr>
+<th>组件</th>
+<th style="text-align: right;">当前环境版本</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>DeepAgents</td>
+<td style="text-align: right;">0.6.12</td>
+</tr>
+<tr>
+<td>langchain-mcp-adapters</td>
+<td style="text-align: right;">0.3.0</td>
+</tr>
+<tr>
+<td>Claude Agent SDK</td>
+<td style="text-align: right;">0.2.110</td>
+</tr>
+<tr>
+<td>OpenAI Agents SDK</td>
+<td style="text-align: right;">0.18.3</td>
+</tr>
+<tr>
+<td>OpenAI Python SDK</td>
+<td style="text-align: right;">2.47.0</td>
+</tr>
+<tr>
+<td>Pi Coding Agent</td>
+<td style="text-align: right;">0.80.7</td>
+</tr>
+</tbody>
+</table>
+<p>报告以当前项目代码行为为主要依据，以 2026-07-23 官方文档说明 Harness 能力。官方最新能力与项目固定版本不一致时，不把最新文档能力直接当作当前 Demo 已实现能力。</p>
+<h3 id="24">2.4 “文件传输优化”的统一定义</h3>
+<p>本报告的文件传输优化必须同时满足三个条件：</p>
+<ol>
+<li><strong>通过文本传输。</strong> Harness 与工具之间继续使用 Tool/MCP 的文本参数和文本结果；文件可以被编码为 Base64、Data URI、UTF-8、路径文本或代理层支持的其他文本表示。</li>
+<li><strong>文件内容不进入 LLM 上下文。</strong> 用户消息、System Prompt、Assistant Tool Call、Tool Result、Session 历史、Trace 和最终 Provider Payload 中只允许出现短引用及元数据。</li>
+<li><strong>任意工具均可无感接入。</strong> 工具代码、工具 Schema、业务逻辑和返回协议不需要识别或适配 <code>@file</code>。如果工具需要特定参数形态，由 Harness 代理层的通用 encoder 或声明式 adapter 在执行边界完成转换。</li>
+</ol>
+<p>这里的“任意工具”包含 Function Tool、MCP Tool、Harness 内置工具和 Extension Tool。它描述的是代理架构的覆盖目标。某一 Demo 当前只包装 MCP 或只支持部分编码时，应评价为尚未完全覆盖，而不能把工具范围缩小为“仅支持某类字符串参数的工具”。</p>
+<hr />
+<h2 id="3-demo">3. 当前图片 Demo 与目标链路</h2>
+<h3 id="31">3.1 统一输入和任务</h3>
+<table>
+<thead>
+<tr>
+<th>项目</th>
+<th>值</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>输入文件</td>
+<td><code>samples/test.png</code></td>
+</tr>
+<tr>
+<td>原始格式</td>
+<td>PNG</td>
+</tr>
+<tr>
+<td>尺寸</td>
+<td>500 × 500</td>
+</tr>
+<tr>
+<td>原始大小</td>
+<td>138,000 bytes</td>
+</tr>
+<tr>
+<td>SHA-256</td>
+<td><code>f76f90e3698cbc8baad3c0587611b564730161d554b327d8aa7bb902ff35f30e</code></td>
+</tr>
+<tr>
+<td>Base64 长度</td>
+<td>184,000 chars</td>
+</tr>
+<tr>
+<td>目标任务</td>
+<td>转换为 JPEG，并返回格式、大小和文件引用</td>
+</tr>
+</tbody>
+</table>
+<h3 id="32-direct-base64">3.2 Direct Base64 基线</h3>
+<p>Direct Base64 让 LLM 承担本应由程序完成的字节搬运：</p>
+<div class="codehilite"><pre><span></span><code>第 1 次模型调用：
+用户消息 = 任务文本 + 184,000 字符 PNG Base64
+
+模型输出：
+Tool Call = 工具名 + 184,000 字符 PNG Base64
+
+工具返回：
+Tool Result = 约 140,972 字符 JPEG Base64
+
+第 2 次模型调用：
+历史用户消息 + Assistant Tool Call + Tool Result
+</code></pre></div>
+
+<p>其主要问题不是 Base64 编码本身，而是 Base64 被模型读取、复制、重新生成并进入后续历史。模型对超长、近似随机字符串的复制并不可靠，失败后 Agent 重试还会重复整个上下文。</p>
+<h3 id="33">3.3 优化目标链路</h3>
+<div class="codehilite"><pre><span></span><code>① 应用注册上传文件
+   test.png → @file:&lt;opaque-id&gt;
+
+② LLM 规划
+   {&quot;image_base64&quot;: &quot;@file:&lt;opaque-id&gt;&quot;, &quot;target_format&quot;: &quot;jpeg&quot;}
+
+③ Harness 输入代理
+   @file:&lt;opaque-id&gt; → 184,000 字符 Base64
+
+④ 原工具执行
+   convert_format(image_base64, target_format)
+
+⑤ Harness 输出代理
+   识别 output_base64 → 解码落盘 → 新 @file / file_id
+
+⑥ LLM 接收
+   文件引用、MIME、大小、哈希等短元数据
+</code></pre></div>
+
+<p>在这条链路中，文本传输仍然存在于 Harness 与 Tool 之间，但文件正文不经过 LLM。</p>
+<h3 id="34">3.4 通用组件</h3>
+<table>
+<thead>
+<tr>
+<th>组件</th>
+<th>职责</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>File Registry</td>
+<td>保存引用、路径、MIME、大小、哈希和 Session 归属</td>
+</tr>
+<tr>
+<td>Prompt Context</td>
+<td>只向 LLM 暴露引用和元数据</td>
+</tr>
+<tr>
+<td>Input Transformer</td>
+<td>Tool 执行前递归展开引用</td>
+</tr>
+<tr>
+<td>Codec Registry</td>
+<td>生成 Base64、Data URI、UTF-8、路径或其他工具原生表示</td>
+</tr>
+<tr>
+<td>Output Detector</td>
+<td>识别原生媒体块、Base64、Data URI、长文本和文件路径</td>
+</tr>
+<tr>
+<td>Output Transformer</td>
+<td>落盘并用文件描述符替换正文</td>
+</tr>
+<tr>
+<td>Context Guard</td>
+<td>模型调用前进行最终扫描</td>
+</tr>
+<tr>
+<td>Audit Log</td>
+<td>只记录引用、阶段、大小和错误码，不记录正文</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="4">4. 评测方法与指标</h2>
+<h3 id="41">4.1 对照组</h3>
+<p>本报告仅使用两个对照口径：</p>
+<ul>
+<li><strong>Direct Base64 基线：</strong> 文件正文进入 LLM，由模型生成包含 Base64 的 Tool Call，工具结果正文再次进入 LLM。</li>
+<li><strong>真实 Agent 端到端文件代理：</strong> LLM 只生成引用，Harness 在 Tool 执行边界展开和外置化文件。</li>
+</ul>
+<p>四套方案均针对同一任务（PNG→JPEG，输入文件 <code>samples/test.png</code>, 138,000 bytes）、通过各自的文件代理机制完成端到端验证。以下各节分别评估每个 Harness 的架构设计和拦截位置。</p>
+<h3 id="42">4.2 评价指标</h3>
+<table>
+<thead>
+<tr>
+<th>分类</th>
+<th>指标</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>LLM 上下文</td>
+<td>文件正文是否出现在 Prompt、Tool Call、Tool Result、Session、Trace、Provider Payload</td>
+</tr>
+<tr>
+<td>文本传输</td>
+<td>LLM 可见参数大小、真实 Tool 参数大小、原始 Tool Result 大小、清洗后结果大小</td>
+</tr>
+<tr>
+<td>性能</td>
+<td>Input/Output/Total Token、Agent 耗时、Tool 耗时、重试次数、任务成本</td>
+</tr>
+<tr>
+<td>透明度</td>
+<td>是否修改 Tool Schema、工具实现和返回协议；是否覆盖任意工具</td>
+</tr>
+<tr>
+<td>通用性</td>
+<td>嵌套参数、JSON 字符串、多编码、原生媒体块、路径和长文本</td>
+</tr>
+<tr>
+<td>可靠性</td>
+<td>未知引用、伪 Base64、超大文件、清洗失败时是否 Fail Closed</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="5-deepagentsmcp-tool-interceptor">5. DeepAgents：MCP Tool Interceptor 方案</h2>
+<h3 id="51-harness">5.1 Harness 接入点</h3>
+<p>DeepAgents 官方支持自定义 Tool 和 Middleware，并基于 LangGraph 运行 Agent Loop。当前 Demo 把文件代理放在 <code>MultiServerMCPClient(tool_interceptors=[...])</code>，因此准确说法是：</p>
+<div class="codehilite"><pre><span></span><code>DeepAgent
+  → LangChain Tool
+  → langchain-mcp-adapters MCP Tool Interceptor
+  → MCP Server
+</code></pre></div>
+
+<p>LangChain 官方定义的 MCP Interceptor 可以在工具执行前修改 <code>request.args</code>，在执行后修改结果或直接短路调用，正好对应文件引用展开和输出外置化。</p>
+<h3 id="52">5.2 当前实现</h3>
+<p>核心文件：</p>
+<ul>
+<li><code>deepagents-middleware/agent_app.py</code></li>
+<li><code>deepagents-middleware/middleware.py</code></li>
+<li><code>deepagents-middleware/file_inject_engine.py</code></li>
+<li><code>deepagents-middleware/benchmark_file_proxy.py</code></li>
+</ul>
+<p>执行过程：</p>
+<ol>
+<li><code>register_file_handle()</code> 把图片注册为 <code>@file:test_png</code>。</li>
+<li><code>file_handle_context()</code> 只把文件名、MIME、大小和引用放入 System Prompt。</li>
+<li>模型面对原始 MCP Schema，仍在 <code>image_base64</code> 参数中填写 <code>@file:test_png</code>。</li>
+<li><code>FileProxyInterceptor</code> 先拒绝模型直接生成的大 Base64。</li>
+<li><code>inject_runtime_file_refs()</code> 递归遍历字典和数组，把引用或符合条件的本地路径转为 Base64。</li>
+<li>原 MCP Tool 收到未改变格式的 <code>image_base64</code>。</li>
+<li>工具返回后，<code>extract_unannotated_base64()</code> 递归识别大 Base64，解码并保存到输出目录。</li>
+<li>LLM 只看到输出路径和元数据。</li>
+</ol>
+<h3 id="53">5.3 透明度</h3>
+<table>
+<thead>
+<tr>
+<th>项目</th>
+<th>结论</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>MCP Tool Schema</td>
+<td>不修改</td>
+</tr>
+<tr>
+<td>MCP Tool 实现</td>
+<td>不修改</td>
+</tr>
+<tr>
+<td>MCP Tool 是否理解 <code>@file</code></td>
+<td>否</td>
+</tr>
+<tr>
+<td>输入嵌套结构</td>
+<td>支持字典和数组递归</td>
+</tr>
+<tr>
+<td>输出嵌套结构</td>
+<td>支持 JSON 字典和数组递归</td>
+</tr>
+<tr>
+<td>非 MCP Tool</td>
+<td>当前实现未覆盖</td>
+</tr>
+<tr>
+<td>编码选择</td>
+<td>当前运行链路固定展开为 Base64</td>
+</tr>
+</tbody>
+</table>
+<p>因此，DeepAgents Demo 对任意 MCP Tool 可以保持工具侧无感，但还不是对任意 Harness Tool 的统一代理。正式扩展时应把 <code>FileProxyInterceptor</code> 的纯转换逻辑复用到 LangChain <code>wrap_tool_call</code> 或等价普通 Tool Middleware。</p>
+<h3 id="54-agent">5.4 真实 Agent 结果</h3>
+<p>测试模型为 <code>deepseek-v4-pro</code>，连接 13 个 MCP Tools，执行“PNG 转 JPEG”。</p>
+<table>
+<thead>
+<tr>
+<th>指标</th>
+<th style="text-align: right;">Direct Base64</th>
+<th style="text-align: right;">文件代理</th>
+<th style="text-align: right;">变化</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>总 Token</td>
+<td style="text-align: right;">约 620,296</td>
+<td style="text-align: right;">9,514</td>
+<td style="text-align: right;">-98.47%</td>
+</tr>
+<tr>
+<td>模型输入 Token</td>
+<td style="text-align: right;">约 491,915</td>
+<td style="text-align: right;">9,217</td>
+<td style="text-align: right;">-98.13%</td>
+</tr>
+<tr>
+<td>完整逻辑 Tool Call</td>
+<td style="text-align: right;">约 184,080 B</td>
+<td style="text-align: right;">94 B</td>
+<td style="text-align: right;">-99.95%</td>
+</tr>
+<tr>
+<td>LLM 可见 Tool Result</td>
+<td style="text-align: right;">141,095 B</td>
+<td style="text-align: right;">241 B</td>
+<td style="text-align: right;">-99.83%</td>
+</tr>
+<tr>
+<td>Agent 执行</td>
+<td style="text-align: right;">3 次重试后未完成，至少 478.7 s</td>
+<td style="text-align: right;">9.843 s</td>
+<td style="text-align: right;">成功链路至少 48.6×</td>
+</tr>
+<tr>
+<td>单任务成本</td>
+<td style="text-align: right;">约 ¥1.851653</td>
+<td style="text-align: right;">¥0.016105</td>
+<td style="text-align: right;">-99.13%</td>
+</tr>
+</tbody>
+</table>
+<p>文件代理真实链路中：</p>
+<ul>
+<li>第一次模型调用：4,491 input + 144 output tokens。</li>
+<li>第二次模型调用：4,726 input + 153 output tokens。</li>
+<li>MCP 参数：184,042 bytes。</li>
+<li>MCP 原始结果：141,095 bytes。</li>
+<li>MCP 图片转换耗时：0.366 s。</li>
+<li>输出 JPEG：105,728 bytes。</li>
+</ul>
+<p>Direct Base64 的 Token 数是基于模型 Tokenizer 和理想化调用流程的静态估算，用于说明数量级差异；真实 Direct 运行中模型往往因无法稳定复制长 Base64 而出错重试。核心结论是：将文件正文从模型上下文移出，模型从“搬运数据”变为“生成控制指令”，从根本上避免了 Token 膨胀和重试风险。</p>
+<hr />
+<h2 id="6-claude-agent-sdkhook-first">6. Claude Agent SDK：Hook-first 方案</h2>
+<h3 id="61-harness">6.1 Harness 接入点</h3>
+<p>Claude Agent SDK 官方提供 <code>UserPromptSubmit</code>、<code>PreToolUse</code>、<code>PostToolUse</code> 等 Hooks。当前官方文档说明：</p>
+<ul>
+<li><code>PreToolUse.updatedInput</code> 可以修改实际执行的工具参数。</li>
+<li><code>PostToolUse.updatedToolOutput</code> 可以在 Claude 看见结果前替换任意工具输出。</li>
+<li>Matcher 为空时可匹配全部工具。</li>
+<li>多个匹配 Hook 并行运行，不能依赖完成顺序。</li>
+</ul>
+<p>这意味着 Claude Hooks 在机制上可以覆盖内置工具、MCP Tool 和其他 Agent SDK Tool，是实现“任意工具无感接入”的强扩展点。</p>
+<h3 id="62">6.2 当前实现</h3>
+<p>核心文件：</p>
+<ul>
+<li><code>Claude-agent-Hook-first/hook_file_proxy.py</code></li>
+<li><code>Claude-agent-Hook-first/agent_app.py</code></li>
+<li><code>Claude-agent-Hook-first/imgconv_file_id_server.py</code></li>
+<li><code>Claude-agent-Hook-first/file_store.py</code></li>
+</ul>
+<p>输入侧：</p>
+<ol>
+<li><code>UserPromptSubmit</code> 追加文件引用上下文。</li>
+<li>模型在原始 <code>image_base64</code> 参数中使用 <code>@file:test_png</code>。</li>
+<li><code>PreToolUse</code> 递归替换引用为 Base64。</li>
+<li>原 Tool 收到 184,000 字符 Base64。</li>
+</ol>
+<p>输出侧存在两条实现路径：</p>
+<ul>
+<li><code>hook_file_proxy.py</code> 的通用 <code>post_tool_use()</code>：递归识别 Base64、落盘并替换输出。</li>
+<li><code>agent_app.py</code> 的实际示例：连接修改后的 <code>imgconv_file_id_server.py</code>，由 Server 主动保存输出并返回 <code>file_id</code>。</li>
+</ul>
+<h3 id="63">6.3 对任意工具目标的评价</h3>
+<p>Claude 的 Harness 能力可以满足任意工具拦截，但当前主示例只对 <code>mcp__imgconv__*</code> 注册 <code>PreToolUse</code>，并让专用 MCP Server 返回 <code>file_id</code>。要符合本报告的严格目标，推荐调整为：</p>
+<div class="codehilite"><pre><span></span><code>PreToolUse matcher = 全部工具
+  → 只转换精确注册的 @file 引用
+
+PostToolUse matcher = 全部工具
+  → 用 updatedToolOutput 外置化文件结果
+
+原 MCP Server
+  → 保持原始 Base64 输出协议不变
+</code></pre></div>
+
+<p>这样工具代码和返回协议均不需要调整。对于 Harness 内部大结果保护，需要保证 <code>PostToolUse</code> 能拿到原始结果；若运行时在 Hook 之前已经截断结果，则应把更早的执行包装点作为输出边界，而不能要求业务 Tool 改造。</p>
+<h3 id="64">6.4 本地链路验证</h3>
+<p><code>simulate_hook_flow.py</code> 使用同一 Hook 核心完成了：</p>
+<table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>LLM 可见输入</td>
+<td><code>@file:test_png</code></td>
+</tr>
+<tr>
+<td>PreToolUse 后工具输入</td>
+<td>184,000 字符 Base64</td>
+</tr>
+<tr>
+<td>原始 Tool</td>
+<td>成功把 PNG 转换为 JPEG</td>
+</tr>
+<tr>
+<td>PostToolUse 后</td>
+<td>Base64 被替换为本地文件路径</td>
+</tr>
+<tr>
+<td>输出文件</td>
+<td>105,728-byte JPEG</td>
+</tr>
+</tbody>
+</table>
+<p>另对 <code>imgconv_file_id_server.py</code> 进行了直接验证，得到 <code>file_id</code>、文件名、<code>image/jpeg</code>、105,728-byte 大小等元数据，结果中不含输出 Base64。</p>
+<h3 id="65">6.5 小结</h3>
+<p>Claude Agent SDK 的优势是输入输出修改点属于官方统一 Hook，天然适合覆盖任意工具。当前 Demo 的主要改进方向不是增强 Hook 能力，而是把主运行示例从“专用 file_id Tool”统一回“原工具 + 通用 PostToolUse 外置化”，从而完全贯彻工具侧无感。</p>
+<hr />
+<h2 id="7-openai-agents-sdkmcp-wrapper">7. OpenAI Agents SDK：MCP Wrapper 与模型输入兜底</h2>
+<h3 id="71-harness">7.1 Harness 接入点</h3>
+<p>OpenAI Agents SDK 提供 <code>Agent</code>、<code>Runner</code>、本地/远程 MCP Server、Guardrails、Sessions 和 Tracing。当前 Demo 使用两个关键边界：</p>
+<ul>
+<li>包装本地 <code>MCPServer.call_tool()</code>，在真实工具调用前后转换输入输出。</li>
+<li>使用 <code>RunConfig.call_model_input_filter</code>，在每次模型调用前清洗最终输入。</li>
+</ul>
+<p>官方 <code>RunConfig</code> 文档说明 <code>call_model_input_filter</code> 会在调用模型前收到 instructions 和 input items，并可返回修改后的模型输入；<code>trace_include_sensitive_data=False</code> 可以保留 Span 而不记录 Tool/LLM 的敏感输入输出。</p>
+<h3 id="72">7.2 当前实现</h3>
+<p>核心文件：</p>
+<ul>
+<li><code>file_proxy/mcp_server_proxy.py</code></li>
+<li><code>file_proxy/input_transform.py</code></li>
+<li><code>file_proxy/output_transform.py</code></li>
+<li><code>file_proxy/context_guard.py</code></li>
+<li><code>file_proxy/runtime.py</code></li>
+<li><code>file_proxy/bootstrap.py</code></li>
+</ul>
+<p>输入链路：</p>
+<div class="codehilite"><pre><span></span><code>Agent instructions 注入引用协议
+  → LLM 生成 @file?...as=&lt;encoding&gt;
+  → FileProxyMCPServer.call_tool()
+  → ArgumentTransformer 递归展开
+  → 原 MCPServer.call_tool()
+</code></pre></div>
+
+<p>编码由引用显式指定：</p>
+<ul>
+<li><code>?as=base64</code></li>
+<li><code>?as=data-uri</code></li>
+<li><code>?as=utf8</code></li>
+<li><code>?as=local-path</code></li>
+</ul>
+<p>这种设计比依赖参数名猜测更稳定：工具需要何种文本视图由引用决定，输入 Transformer 不读取 Tool Schema，也不使用额外分类模型。</p>
+<p>输出链路支持：</p>
+<ul>
+<li>MCP <code>ImageContent</code> 和 <code>AudioContent</code></li>
+<li><code>BlobResourceContents</code></li>
+<li>TextContent 中的 JSON</li>
+<li><code>structuredContent</code></li>
+<li><code>_meta</code></li>
+<li>Base64 和 Data URI</li>
+<li>已存在的绝对本地路径</li>
+<li>超过阈值的长文本</li>
+</ul>
+<p>所有文件结果被替换为包含 <code>ref</code>、名称、MIME、大小和 SHA-256 的描述符。</p>
+<h3 id="73">7.3 三层防线</h3>
+<ol>
+<li><code>ArgumentTransformer</code>：只展开精确注册的引用。</li>
+<li><code>OutputTransformer</code>：工具结果进入 Runner 前完成外置化。</li>
+<li><code>ModelContextGuard</code>：每次模型调用前再次扫描全部输入，并把受管路径替换为引用。</li>
+</ol>
+<p>此外，Runtime 强制设置 <code>trace_include_sensitive_data=False</code>。</p>
+<h3 id="74">7.4 对任意工具目标的评价</h3>
+<table>
+<thead>
+<tr>
+<th>工具类型</th>
+<th>当前覆盖</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>本地 Stdio MCP</td>
+<td>支持</td>
+</tr>
+<tr>
+<td>本地/远程 SSE、Streamable HTTP MCP</td>
+<td>Wrapper 结构可复用</td>
+</tr>
+<tr>
+<td>Hosted MCP Tool</td>
+<td>明确 Fail Closed，不支持本地拦截</td>
+</tr>
+<tr>
+<td>Function Tool</td>
+<td>当前未包装</td>
+</tr>
+<tr>
+<td>Computer/Shell/其他 Hosted Tool</td>
+<td>当前未包装</td>
+</tr>
+</tbody>
+</table>
+<p>当前实现对本地 MCP Tool 的透明度很高：<code>list_tools()</code> 原样透传，Schema 不分析、不复制、不投影，工具代码不修改。但要满足“任意工具”目标，需要把 <code>ArgumentTransformer</code> 和 <code>OutputTransformer</code> 接到 Function Tool、Shell Tool 等本地 Tool Dispatcher；Hosted Tool 的执行发生在远端模型基础设施中，本地 Harness 无法在真实调用前后拦截，必须通过本地 façade 或服务端文件引用协议实现。</p>
+<h3 id="75">7.5 验证结果</h3>
+<p>本地测试结果：</p>
+<ul>
+<li><code>pytest</code>：11 passed。</li>
+<li>离线 MCP 端到端审计：通过。</li>
+<li>两次模拟最终模型输入分别为 984 和 1,596 chars。</li>
+<li>原始 PNG Base64：184,000 chars。</li>
+<li>模型可见 Tool 参数：99 chars。</li>
+<li>模型可见 Tool Result：321 chars。</li>
+<li>未发现 Raw Bytes、Base64、Data URI、受管本地路径或超长内联文本。</li>
+<li>模型可见 Tool Schema 与原 MCP Schema 一致。</li>
+</ul>
+<p>图片转换成功，输出为 51,674-byte JPEG。它与 DeepAgents/Claude 的 105,728-byte JPEG 不可直接比较压缩效果，因为示例 Tool 的 JPEG 保存参数不同；文件代理结论只比较正文是否进入 LLM。</p>
+<h3 id="76">7.6 小结</h3>
+<p>OpenAI 方案在“本地 MCP + 严格上下文隔离”上最完整，尤其适合需要 Structured Content、原生媒体块和最终模型请求审计的服务。其通用化重点是从 <code>MCPServer</code> 装饰器上移到统一 Tool Dispatcher，并保留现有的 Codec、Output Detector 和 Context Guard。</p>
+<hr />
+<h2 id="8-pi-agentextension-lifecycle">8. Pi Agent：Extension Lifecycle 方案</h2>
+<h3 id="81-harness">8.1 Harness 接入点</h3>
+<p>Pi 官方将自身定义为最小终端 Coding Harness，通过 TypeScript Extensions 扩展。Extension 生命周期包括：</p>
+<div class="codehilite"><pre><span></span><code>input
+  → before_agent_start
+  → context
+  → before_provider_request
+  → LLM
+  → tool_call
+  → Tool
+  → tool_result
+</code></pre></div>
+
+<p>官方文档明确说明：</p>
+<ul>
+<li><code>tool_call</code> 的 <code>event.input</code> 可原地修改，修改会影响真实工具执行。</li>
+<li><code>tool_result</code> 在结果消息发出前触发，可以修改 <code>content</code>、<code>details</code> 和错误状态。</li>
+<li>这些事件属于统一工具生命周期，不限定某个 MCP Server。</li>
+</ul>
+<h3 id="82">8.2 当前实现</h3>
+<p>核心文件：</p>
+<ul>
+<li><code>src/extension.ts</code></li>
+<li><code>src/input-transform.ts</code></li>
+<li><code>src/output-transform.ts</code></li>
+<li><code>src/context-guard.ts</code></li>
+<li><code>src/file-registry.ts</code></li>
+</ul>
+<p>五个关键防线：</p>
+<ol>
+<li><code>input</code>：把用户输入中的本地路径和图片附件注册为 <code>@file</code>，并从消息图片数组移除原始内容。</li>
+<li><code>tool_call</code>：递归扫描任意 Tool 的输入，把引用转换为 Base64、Data URI、UTF-8 或本地路径。</li>
+<li><code>tool_result</code>：递归识别 Base64、Data URI、原生图片块、长文本和实际文件路径，保存并替换为引用。</li>
+<li><code>context</code>：清洗进入下一轮 Agent 上下文的历史消息。</li>
+<li><code>before_provider_request</code>：在 Provider 序列化完成后再扫描一次最终 Payload。</li>
+</ol>
+<h3 id="83">8.3 任意工具透明接入</h3>
+<p>Pi 当前 Extension 在所有 <code>tool_call</code> 和 <code>tool_result</code> 上生效，不要求工具注册到特定 MCP Wrapper，因此四套 Demo 中它最接近“任意工具统一拦截”。</p>
+<p>当前编码选择规则为：</p>
+<ul>
+<li><code>read</code>、<code>write</code>、<code>edit</code>、<code>grep</code>、<code>find</code>、<code>ls</code> 或 Path 类参数 → 本地路径。</li>
+<li><code>data_uri</code>、<code>data_url</code>、<code>image_url</code> → Data URI。</li>
+<li>文本类参数且文件 MIME 为文本/JSON → UTF-8。</li>
+<li>其他情况 → 配置的默认编码，默认 Base64。</li>
+</ul>
+<p>工具本身不需要改造，但参数名推断不能覆盖所有私有协议。为达到严格的任意工具目标，应把编码规则升级为：</p>
+<div class="codehilite"><pre><span></span><code>显式引用编码 &gt; 声明式 Tool Adapter &gt; 通用参数规则 &gt; 默认编码
+</code></pre></div>
+
+<p>Adapter 位于 Extension 配置中，不进入工具代码，因此仍然满足工具侧无感。</p>
+<h3 id="84">8.4 验证结果</h3>
+<p>使用 Node.js 24.14.0 完成：</p>
+<ul>
+<li>TypeScript <code>tsc --noEmit</code>：通过。</li>
+<li>Vitest：6 个测试文件、11 个测试全部通过。</li>
+<li>真实 <code>imgconv_server.py</code> 集成测试完成：
+  <code>@file → Base64 → PNG 转 JPEG → 本地文件 → 新 @file</code>。</li>
+<li>Lifecycle 测试确认注册了 <code>input</code>、<code>tool_call</code>、<code>tool_result</code>、<code>context</code> 和 <code>before_provider_request</code>。</li>
+<li>Provider Payload 中主动注入的 Base64 被最终兜底层移除。</li>
+</ul>
+<h3 id="85">8.5 小结</h3>
+<p>Pi 的优势不是特定文件处理 API，而是覆盖统一工具生命周期并能作为 Package 分发。在“任意工具无感接入”这一核心目标下，它与 Claude Hooks 的原生覆盖面最好；同时它比 Claude Demo 多了最终 Provider Payload 扫描。</p>
+<hr />
+<h2 id="9-harness">9. 四种 Harness 横向对比</h2>
+<h3 id="91">9.1 扩展位置</h3>
+<table>
+<thead>
+<tr>
+<th>维度</th>
+<th>DeepAgents</th>
+<th>Claude Agent SDK</th>
+<th>OpenAI Agents SDK</th>
+<th>Pi</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>当前主要扩展点</td>
+<td>MCP Tool Interceptor</td>
+<td>Hooks</td>
+<td>MCPServer Wrapper</td>
+<td>Extension Events</td>
+</tr>
+<tr>
+<td>Tool 执行前修改输入</td>
+<td>是</td>
+<td>是</td>
+<td>是</td>
+<td>是</td>
+</tr>
+<tr>
+<td>Tool 执行后修改输出</td>
+<td>是</td>
+<td>是</td>
+<td>是</td>
+<td>是</td>
+</tr>
+<tr>
+<td>当前覆盖任意 Tool</td>
+<td>否，仅 MCP</td>
+<td>Harness 能，Demo matcher 未放开</td>
+<td>否，仅本地 MCP</td>
+<td>是</td>
+</tr>
+<tr>
+<td>最终模型输入兜底</td>
+<td>无独立最终层</td>
+<td>无独立 Provider 层</td>
+<td><code>call_model_input_filter</code></td>
+<td><code>context</code> + <code>before_provider_request</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="92">9.2 工具透明度</h3>
+<table>
+<thead>
+<tr>
+<th>维度</th>
+<th>DeepAgents</th>
+<th>Claude Agent SDK</th>
+<th>OpenAI Agents SDK</th>
+<th>Pi</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Schema 保持不变</td>
+<td>是</td>
+<td>是</td>
+<td>是</td>
+<td>是</td>
+</tr>
+<tr>
+<td>输入侧工具代码不改</td>
+<td>是</td>
+<td>是</td>
+<td>是</td>
+<td>是</td>
+</tr>
+<tr>
+<td>输出侧工具代码不改</td>
+<td>是</td>
+<td>通用 Hook 可以；当前主示例改了 Server</td>
+<td>是</td>
+<td>是</td>
+</tr>
+<tr>
+<td>工具需理解 <code>@file</code></td>
+<td>否</td>
+<td>否</td>
+<td>否</td>
+<td>否</td>
+</tr>
+<tr>
+<td>多编码</td>
+<td>当前固定 Base64</td>
+<td>当前固定 Base64</td>
+<td>显式 4 种编码</td>
+<td>规则推断 4 种编码</td>
+</tr>
+<tr>
+<td>嵌套 JSON</td>
+<td>字典/数组</td>
+<td>字典/数组</td>
+<td>字典/数组及 JSON 字符串</td>
+<td>字典/数组及 JSON 字符串</td>
+</tr>
+</tbody>
+</table>
+<h3 id="93">9.3 输出处理完整度</h3>
+<table>
+<thead>
+<tr>
+<th>输出类型</th>
+<th>DeepAgents</th>
+<th>Claude Demo</th>
+<th>OpenAI</th>
+<th>Pi</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>JSON 内 Base64</td>
+<td>是</td>
+<td>是</td>
+<td>是</td>
+<td>是</td>
+</tr>
+<tr>
+<td>Data URI</td>
+<td>未专项处理</td>
+<td>未专项处理</td>
+<td>是</td>
+<td>是</td>
+</tr>
+<tr>
+<td>原生图片块</td>
+<td>未完整覆盖</td>
+<td>未专项处理</td>
+<td>是</td>
+<td>是</td>
+</tr>
+<tr>
+<td>Structured Content</td>
+<td>未完整覆盖</td>
+<td>SDK 输出依赖 Hook 载荷</td>
+<td>是</td>
+<td>通过统一 content/details</td>
+</tr>
+<tr>
+<td>文件路径</td>
+<td>是，返回路径</td>
+<td>是</td>
+<td>是并转描述符</td>
+<td>是并转引用</td>
+</tr>
+<tr>
+<td>长文本</td>
+<td>仅可解码 Base64 文本</td>
+<td>可解码 Base64 文本</td>
+<td>阈值外置化</td>
+<td>文件输入关联字段阈值外置化</td>
+</tr>
+<tr>
+<td>清洗失败策略</td>
+<td>部分原样返回</td>
+<td>取决于 Hook</td>
+<td>Fail Closed</td>
+<td>Fail Closed</td>
+</tr>
+</tbody>
+</table>
+<h3 id="94">9.4 上下文隔离</h3>
+<table>
+<thead>
+<tr>
+<th>防线</th>
+<th>DeepAgents</th>
+<th>Claude</th>
+<th>OpenAI</th>
+<th>Pi</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>用户输入引用化</td>
+<td>启动注册</td>
+<td>UserPromptSubmit</td>
+<td>应用注册</td>
+<td>input</td>
+</tr>
+<tr>
+<td>模型生成大 Base64 拦截</td>
+<td>是</td>
+<td>当前未单独拦截</td>
+<td>Context Guard 可清洗</td>
+<td>tool_call 阻止</td>
+</tr>
+<tr>
+<td>Tool Result 外置化</td>
+<td>Interceptor</td>
+<td>PostToolUse/file_id</td>
+<td>Wrapper</td>
+<td>tool_result</td>
+</tr>
+<tr>
+<td>Session 历史复查</td>
+<td>无独立层</td>
+<td>无独立层</td>
+<td>每次模型输入过滤</td>
+<td>context</td>
+</tr>
+<tr>
+<td>Provider Payload 复查</td>
+<td>无独立层</td>
+<td>无独立层</td>
+<td>模型调用前过滤</td>
+<td>before_provider_request</td>
+</tr>
+<tr>
+<td>Trace 敏感内容控制</td>
+<td>需另配</td>
+<td>需另配</td>
+<td>显式关闭敏感数据</td>
+<td>Audit 不保存正文</td>
+</tr>
+</tbody>
+</table>
+<h3 id="95">9.5 综合评分</h3>
+<p>评分采用 1—5 分，表示当前 Demo 对本报告目标的完成度，不代表 Harness 的通用优劣。</p>
+<table>
+<thead>
+<tr>
+<th>维度</th>
+<th style="text-align: right;">DeepAgents</th>
+<th style="text-align: right;">Claude</th>
+<th style="text-align: right;">OpenAI</th>
+<th style="text-align: right;">Pi</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>文件正文绕过 LLM</td>
+<td style="text-align: right;">4</td>
+<td style="text-align: right;">4</td>
+<td style="text-align: right;">5</td>
+<td style="text-align: right;">5</td>
+</tr>
+<tr>
+<td>任意工具覆盖</td>
+<td style="text-align: right;">3</td>
+<td style="text-align: right;">5</td>
+<td style="text-align: right;">3</td>
+<td style="text-align: right;">5</td>
+</tr>
+<tr>
+<td>工具侧零改造</td>
+<td style="text-align: right;">5</td>
+<td style="text-align: right;">3（当前主示例）/5（通用 Hook）</td>
+<td style="text-align: right;">5</td>
+<td style="text-align: right;">5</td>
+</tr>
+<tr>
+<td>多格式输出识别</td>
+<td style="text-align: right;">3</td>
+<td style="text-align: right;">3</td>
+<td style="text-align: right;">5</td>
+<td style="text-align: right;">4</td>
+</tr>
+<tr>
+<td>最终上下文兜底</td>
+<td style="text-align: right;">3</td>
+<td style="text-align: right;">3</td>
+<td style="text-align: right;">5</td>
+<td style="text-align: right;">5</td>
+</tr>
+<tr>
+<td>现有性能证据</td>
+<td style="text-align: right;">5</td>
+<td style="text-align: right;">4</td>
+<td style="text-align: right;">4</td>
+<td style="text-align: right;">4</td>
+</tr>
+<tr>
+<td>分发与复用</td>
+<td style="text-align: right;">4</td>
+<td style="text-align: right;">4</td>
+<td style="text-align: right;">4</td>
+<td style="text-align: right;">5</td>
+</tr>
+</tbody>
+</table>
+<h3 id="96">9.6 关键取舍</h3>
+<ul>
+<li><strong>DeepAgents：</strong> 最适合已有 LangChain MCP 体系；要覆盖任意 Tool，需要从 MCP Interceptor 扩展到统一 Tool Middleware。</li>
+<li><strong>Claude：</strong> 官方 Hook 对任意 Tool 的输入输出覆盖最直接；主示例应去掉专用 file_id Server 依赖。</li>
+<li><strong>OpenAI：</strong> 本地 MCP 的内容识别和模型输入防线最严密；Hosted Tool 不能通过本地 Wrapper 透明拦截。</li>
+<li><strong>Pi：</strong> 统一工具事件和 Provider Payload 事件使其最接近 Harness 级通用代理；编码选择需要从参数名推断升级为显式 Codec/Adapter。</li>
+</ul>
+<hr />
+<h2 id="10-demo">10. Demo 验证结果汇总</h2>
+<h3 id="101">10.1 结果表</h3>
+<table>
+<thead>
+<tr>
+<th>Harness</th>
+<th>验证形式</th>
+<th>输入正文是否进入 LLM</th>
+<th>Tool 是否收到原生 Base64</th>
+<th>输出正文是否返回 LLM</th>
+<th>结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>DeepAgents</td>
+<td>真实模型 + 真实 Agent + 13 MCP Tools</td>
+<td>否</td>
+<td>是</td>
+<td>否</td>
+<td>成功，Token 降低 98.47%</td>
+</tr>
+<tr>
+<td>Claude</td>
+<td>Hook 核心链路的本地验证 + 真实模型</td>
+<td>否</td>
+<td>是，184,000 chars</td>
+<td>否</td>
+<td>成功，105,728-byte JPEG</td>
+</tr>
+<tr>
+<td>OpenAI</td>
+<td>Runner 输入过滤 + 真实 MCP</td>
+<td>否，审计 0 findings</td>
+<td>是</td>
+<td>否，321 chars 描述符</td>
+<td>11 tests passed</td>
+</tr>
+<tr>
+<td>Pi</td>
+<td>Lifecycle 模拟 + 真实图片 Tool</td>
+<td>否</td>
+<td>是</td>
+<td>否</td>
+<td>11 tests passed</td>
+</tr>
+</tbody>
+</table>
+<h3 id="102-deepagents">10.2 DeepAgents</h3>
+<p>DeepAgents 的真实 Agent 数据证明，性能收益主要来自消除模型上下文中的文件正文，而不是减少 Harness 与 Tool 之间的文本传输。MCP 侧仍然传输约 184 KB Base64 输入和约 141 KB Base64 输出，但 LLM 侧只看到 94-byte Tool Call 和 241-byte Tool Result。</p>
+<p>这正符合本报告定义：<strong>保留文本工具协议，把文件正文从模型数据面移出。</strong></p>
+<h3 id="103-claude">10.3 Claude</h3>
+<p>Claude 本地验证证明 <code>@file → PreToolUse → Base64 → Tool → PostToolUse → 文件引用</code> 的链路成立。官方当前 Hooks 又明确允许 <code>updatedToolOutput</code> 替换任意工具输出，因此通用实现不需要业务 Tool 返回专用 <code>file_id</code>。</p>
+<h3 id="104-openai">10.4 OpenAI</h3>
+<p>OpenAI 离线审计构造了模型调用前后的两次完整输入：</p>
+<ul>
+<li>第一次模型输入：只含用户请求和引用协议。</li>
+<li>第二次模型输入：包含历史 Tool Call 和清洗后的 Tool Result。</li>
+</ul>
+<p>两次均未发现原始 Base64、Data URI、文件路径或长文本，证明 MCP Wrapper 与 <code>call_model_input_filter</code> 的组合可以防止历史消息把文件正文带回模型。</p>
+<h3 id="105-pi">10.5 Pi</h3>
+<p>Pi 测试覆盖了从交互输入、附件、Tool Call、Tool Result 到 Provider Payload 的完整生命周期。即使模拟其他扩展或历史状态在最终 Payload 中重新放入 Base64，<code>before_provider_request</code> 仍会清除正文。</p>
+<hr />
+<h2 id="11_1">11. 选型建议与推荐架构</h2>
+<h3 id="111">11.1 按场景选型</h3>
+<h4 id="deepagentslangchain">已有 DeepAgents/LangChain</h4>
+<p>保留 MCP Tool Interceptor 方案，将 <code>file_inject_engine</code> 重构为 Harness 无关核心，再增加普通 Tool Middleware。这样可以延续现有 98% 以上 Token 优化结果，并逐步达到任意工具覆盖。</p>
+<h4 id="claude-agent-sdk">Claude Agent SDK 应用</h4>
+<p>采用全局 <code>PreToolUse</code> + <code>PostToolUse</code>：</p>
+<ul>
+<li>Matcher 覆盖全部工具。</li>
+<li>只转换精确注册的文件引用，普通字符串不动。</li>
+<li>使用 <code>updatedToolOutput</code> 外置化工具返回内容。</li>
+<li>不要求 MCP Server 返回 <code>file_id</code>。</li>
+</ul>
+<h4 id="openai-agents-sdk">OpenAI Agents SDK 服务</h4>
+<p>保留现有 MCP Wrapper、Output Detector 和 <code>call_model_input_filter</code>。新增统一 Tool Adapter：</p>
+<ul>
+<li>Local MCP 继续使用 <code>FileProxyMCPServer</code>。</li>
+<li>Function Tool 在执行函数前后使用同一 Transformer。</li>
+<li>Shell/Computer 等本地工具通过对应执行包装器接入。</li>
+<li>Hosted Tool 使用本地 façade 或远端共同支持的文件引用协议。</li>
+</ul>
+<h4 id="pi-coding-agent">Pi Coding Agent</h4>
+<p>以当前 Pi Package 为基础，继续覆盖全部工具事件。把 <code>encodingFor(toolName, key)</code> 从纯启发式升级为显式 Codec Registry，并允许通过项目配置为新工具声明参数编码，而无需修改工具。</p>
+<h3 id="112-harness">11.2 推荐的 Harness 无关协议</h3>
+<p>建议统一引用格式：</p>
+<div class="codehilite"><pre><span></span><code>@file:&lt;session-id&gt;:&lt;opaque-id&gt;?as=&lt;encoding&gt;
+</code></pre></div>
+
+<p>示例：</p>
+<div class="codehilite"><pre><span></span><code>@file:s_123:photo_a8f9?as=base64
+@file:s_123:photo_a8f9?as=data-uri
+@file:s_123:notes_20b1?as=utf8
+@file:s_123:archive_77c2?as=local-path
+</code></pre></div>
+
+<p>模型可见描述符：</p>
+<div class="codehilite"><pre><span></span><code><span class="p">{</span>
+<span class="w">  </span><span class="nt">&quot;ref&quot;</span><span class="p">:</span><span class="w"> </span><span class="s2">&quot;@file:s_123:photo_a8f9?as=base64&quot;</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">&quot;name&quot;</span><span class="p">:</span><span class="w"> </span><span class="s2">&quot;test.png&quot;</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">&quot;mime_type&quot;</span><span class="p">:</span><span class="w"> </span><span class="s2">&quot;image/png&quot;</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">&quot;size&quot;</span><span class="p">:</span><span class="w"> </span><span class="mi">138000</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">&quot;sha256&quot;</span><span class="p">:</span><span class="w"> </span><span class="s2">&quot;f76f90e3...&quot;</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>禁止在描述符中暴露真实本地路径。</p>
+<h3 id="113">11.3 任意工具无感接入的适配顺序</h3>
+<p>要同时满足“任意工具”和“工具零改造”，代理层应按以下优先级决定最终参数表示：</p>
+<ol>
+<li>引用显式指定的 <code>?as=</code> 编码。</li>
+<li>Harness 侧声明式 Tool Adapter。</li>
+<li>Tool Schema 的类型信息。</li>
+<li>参数名和 MIME 的通用启发式。</li>
+<li>默认 Base64。</li>
+</ol>
+<p>对于非字符串协议，Adapter 可以返回数字数组、对象或 Multipart 描述，但适配代码仍属于 Harness 文件代理，不进入业务 Tool。</p>
+<h3 id="114">11.4 推荐生产架构</h3>
+<div class="codehilite"><pre><span></span><code>                    ┌─────────────────────────────┐
+用户上传/本地文件 ──► Session File Registry       │
+                    │ ref / mime / size / hash    │
+                    └──────────────┬──────────────┘
+                                   │ 短引用
+                                   ▼
+┌──────────────┐        ┌─────────────────────────────┐
+│ LLM Provider │◄───────► Agent Harness               │
+│ 只见引用/元数据│        │                             │
+└──────────────┘        │ ① Prompt Context            │
+                        │ ② Input Transformer          │
+                        │ ③ Codec / Tool Adapter       │
+                        │ ④ Output Detector            │
+                        │ ⑤ Output Transformer         │
+                        │ ⑥ Context / Trace Guard      │
+                        └──────────────┬──────────────┘
+                                       │ 工具原生参数
+                                       ▼
+                              ┌──────────────────┐
+                              │ 任意原始工具      │
+                              │ 无需理解 @file    │
+                              └──────────────────┘
+</code></pre></div>
+
+<h3 id="115">11.5 最终结论</h3>
+<p>四种 Harness 都能实现“文件通过文本协议传给工具、文件正文绕过 LLM”的核心模式，但它们的最佳拦截位置不同：</p>
+<ul>
+<li>DeepAgents：MCP Interceptor/Tool Middleware。</li>
+<li>Claude Agent SDK：<code>PreToolUse</code>/<code>PostToolUse</code>。</li>
+<li>OpenAI Agents SDK：Tool Wrapper + <code>call_model_input_filter</code>。</li>
+<li>Pi：<code>tool_call</code>/<code>tool_result</code> + <code>context</code>/<code>before_provider_request</code>。</li>
+</ul>
+<p>如果把“任意工具均可无感接入”作为最高优先级，推荐采用 <strong>Harness 统一工具生命周期拦截 + 独立 Codec Registry + 最终 Provider Context Guard</strong>。在现有四套实现中，Pi 和 Claude 提供最直接的任意工具生命周期覆盖；OpenAI 提供最完整的本地 MCP 输出识别和最终模型输入防线；DeepAgents 则已有最有说服力的真实 Agent 性能数据。</p>
+<p>长期方案不应为每个工具重新实现文件上传或 <code>file_id</code> 接口，而应把文件引用、编码、外置化和审计做成 Harness 的横切能力。这样才能同时满足：</p>
+<div class="codehilite"><pre><span></span><code>文本传输 + LLM 上下文隔离 + 任意工具侧零改造
+</code></pre></div>
+
+<hr />
+<h2 id="_1">附录</h2>
+<h3 id="a">A. 关键代码索引</h3>
+<table>
+<thead>
+<tr>
+<th>方案</th>
+<th>文件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>DeepAgents</td>
+<td><code>deepagents-middleware/middleware.py</code></td>
+</tr>
+<tr>
+<td>DeepAgents</td>
+<td><code>deepagents-middleware/file_inject_engine.py</code></td>
+</tr>
+<tr>
+<td>DeepAgents</td>
+<td><code>deepagents-middleware/BENCHMARK_RESULTS.md</code></td>
+</tr>
+<tr>
+<td>Claude</td>
+<td><code>Claude-agent-Hook-first/hook_file_proxy.py</code></td>
+</tr>
+<tr>
+<td>Claude</td>
+<td><code>Claude-agent-Hook-first/agent_app.py</code></td>
+</tr>
+<tr>
+<td>OpenAI</td>
+<td><code>openai-agents-file-proxy/file_proxy/mcp_server_proxy.py</code></td>
+</tr>
+<tr>
+<td>OpenAI</td>
+<td><code>openai-agents-file-proxy/file_proxy/output_transform.py</code></td>
+</tr>
+<tr>
+<td>OpenAI</td>
+<td><code>openai-agents-file-proxy/file_proxy/context_guard.py</code></td>
+</tr>
+<tr>
+<td>Pi</td>
+<td><code>pi-file-proxy/src/extension.ts</code></td>
+</tr>
+<tr>
+<td>Pi</td>
+<td><code>pi-file-proxy/src/input-transform.ts</code></td>
+</tr>
+<tr>
+<td>Pi</td>
+<td><code>pi-file-proxy/src/output-transform.ts</code></td>
+</tr>
+<tr>
+<td>Pi</td>
+<td><code>pi-file-proxy/src/context-guard.ts</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="b-benchmark">B. 本次复核与 Benchmark 命令</h3>
+<div class="codehilite"><pre><span></span><code><span class="c1"># Claude Hook 核心链路</span>
+python3.11<span class="w"> </span>Claude-agent-Hook-first/simulate_hook_flow.py
+
+<span class="c1"># OpenAI Agents SDK</span>
+<span class="nb">cd</span><span class="w"> </span>openai-agents-file-proxy
+python3.11<span class="w"> </span>-m<span class="w"> </span>pytest<span class="w"> </span>-q
+python3.11<span class="w"> </span>demo/leakage_audit.py<span class="w"> </span>../samples/test.png<span class="w"> </span>--offline
+
+<span class="c1"># Pi（Node.js &gt;= 22.19）</span>
+<span class="nb">cd</span><span class="w"> </span>pi-file-proxy
+npm<span class="w"> </span>run<span class="w"> </span>typecheck
+npm<span class="w"> </span><span class="nb">test</span>
+</code></pre></div>
+
+<h3 id="c-deepagents-benchmark">C. DeepAgents Benchmark 数据</h3>
+<p>完整说明：</p>
+<div class="codehilite"><pre><span></span><code>deepagents-middleware/BENCHMARK_RESULTS.md
+</code></pre></div>
+
+<p>机器可读记录：</p>
+<div class="codehilite"><pre><span></span><code>outputs/deepagents-middleware/benchmark_bypass.json
+</code></pre></div>
+</body>
+</html>
