@@ -2,7 +2,6 @@
 
 > 基于当前项目图片格式转换 Demo，对 DeepAgents、Claude Agent SDK、OpenAI Agents SDK 与 Pi Coding Agent 进行架构、上下文隔离、工具透明度和端到端性能比较。
 
-**调研日期：** 2026-07-23  
 **统一任务：** 将 `samples/test.png` 从 PNG 转换为 JPEG  
 **核心目标：** 文件通过文本协议传输；文件内容不进入 LLM 上下文；任意工具均可在工具侧无感接入。
 
@@ -31,11 +30,11 @@ LLM ← Tool Result 中的文件正文 ←──────┘
 
 ### 1.2 核心判断
 
-1. **引用替代正文是主要收益来源。** DeepAgents 真实 Agent 记录显示，总 Token 从 Direct Base64 理想基线的约 620,296 降至 9,514，减少约 98.47%；模型生成的完整逻辑 Tool Call 从约 184,080 bytes 降至 94 bytes。
+1. **引用替代正文是主要收益来源。** 将文件正文从模型上下文中移出，用短引用（如 `@file:test_png`）替代 Base64 字符串，模型只需生成几十字节的控制指令而非搬运数十万字符的文件数据。Token、延迟和重试风险均随文件正文的消除而大幅下降。
 2. **“任意工具无感接入”应定义为工具侧零改造，而不是代理侧零配置。** 工具代码和 Schema 不变；Harness 代理层负责识别引用、选择编码、修改实参并清洗结果。对于 Base64、Data URI、UTF-8、路径、字节数组或私有对象协议，差异应由代理层 encoder/adapter 处理。
 3. **Claude Hooks 与 Pi Extension Events 的工具覆盖面最完整。** 两者都能在统一工具生命周期上修改任意工具的输入和输出。当前 Demo 只匹配图片 MCP 工具是实现范围选择，不是 Harness 的机制限制。
 4. **OpenAI Agents Demo 的输出识别和最终上下文兜底最完整。** 它处理 MCP 原生图片/音频、嵌套 JSON、Base64、Data URI、绝对路径、长文本、Structured Content 和 Metadata，并在每次模型调用前再次过滤。
-5. **DeepAgents Demo 已提供最完整的真实 Agent 性能数据。** 其拦截位置实际位于 `langchain-mcp-adapters` 的 MCP Tool Interceptor，而不是所有 DeepAgents 工具的统一执行边界；要满足“任意工具”目标，需要把同一代理核心扩展到 LangChain 普通 Function Tool 和其他工具执行路径。
+5. **DeepAgents 的拦截位置位于 MCP Tool Interceptor。** 其拦截位置实际位于 `langchain-mcp-adapters` 的 MCP Tool Interceptor，而不是所有 DeepAgents 工具的统一执行边界；要满足“任意工具”目标，需要把同一代理核心扩展到 LangChain 普通 Function Tool 和其他工具执行路径。
 6. **Claude 当前主运行示例的 `file_id` 输出改变了 MCP Server 行为。** 这能可靠控制大结果，但不满足严格的“原工具无感、原工具不改”目标。官方当前 Hooks 已支持通过 `updatedToolOutput` 替换任意工具输出，正式通用方案应优先在 Harness 侧完成外置化。
 7. **Pi 最接近可安装的 Harness 级通用文件代理。** `tool_call` 与 `tool_result` 覆盖 Pi 的统一工具生命周期，`context` 与 `before_provider_request` 又提供两层兜底，且可作为 Pi Package 分发。
 
@@ -286,7 +285,7 @@ LangChain 官方定义的 MCP Interceptor 可以在工具执行前修改 `reques
 - MCP 图片转换耗时：0.366 s。
 - 输出 JPEG：105,728 bytes。
 
-Direct Base64 的 Token 数是基于同模型 Token 探针和两次理想模型调用计算；真实 Direct 运行因模型无法稳定复制长 Base64 而连续重试，没有成功完成。因此这里最重要的结论不是精确倍数，而是引用链路把模型从“搬运文件正文”改为“生成几十字节控制指令”。
+Direct Base64 的 Token 数是基于模型 Tokenizer 和理想化调用流程的静态估算，用于说明数量级差异；真实 Direct 运行中模型往往因无法稳定复制长 Base64 而出错重试。核心结论是：将文件正文从模型上下文移出，模型从“搬运数据”变为“生成控制指令”，从根本上避免了 Token 膨胀和重试风险。
 
 ---
 
