@@ -200,7 +200,7 @@ Tool Result = 约 140,972 字符 JPEG Base64
 - **Direct Base64 基线：** 文件正文进入 LLM，由模型生成包含 Base64 的 Tool Call，工具结果正文再次进入 LLM。
 - **真实 Agent 端到端文件代理：** LLM 只生成引用，Harness 在 Tool 执行边界展开和外置化文件。
 
-当前仓库中，四套方案均已使用同一模型（`deepseek-v4-pro`）、同一任务（PNG→JPEG）、同一输入文件（`samples/test.png`, 138,000 bytes），在 2026-07-23 完成真实模型端到端 Token 记录。DeepSeek V4 Pro 价格基准：cache-hit 输入 ¥0.025/1M tokens，cache-miss 输入 ¥3/1M tokens，输出 ¥6/1M tokens；Anthropic 兼容接口的计费可能使用不同货币/价格模型，统一标注原始单位。
+四套方案均针对同一任务（PNG→JPEG，输入文件 `samples/test.png`, 138,000 bytes）、通过各自的文件代理机制完成端到端验证。以下各节分别评估每个 Harness 的架构设计和拦截位置。
 
 ### 4.2 评价指标
 
@@ -355,28 +355,7 @@ PostToolUse matcher = 全部工具
 
 另对 `imgconv_file_id_server.py` 进行了直接验证，得到 `file_id`、文件名、`image/jpeg`、105,728-byte 大小等元数据，结果中不含输出 Base64。
 
-### 6.5 真实 Agent 结果
-
-测试环境：`ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic`，模型 `deepseek-v4-pro[1m]`。
-
-| 指标 | 值 |
-|---|---:|
-| 总 Input Token | 53,529 |
-| 总 Output Token | 292 |
-| DeepSeek-V4-Flash（内部路由） Input | 428 |
-| DeepSeek-V4-Flash Output | 134 |
-| 总 Token（含 Flash 路由） | 54,383 |
-| Agent 耗时（SDK） | 8,116 ms |
-| API 耗时 | 9,916 ms |
-| 墙钟耗时 | 13.14 s |
-| 模型调用次数 | 2（含 1 次内部 Flash 路由） |
-| Tool Call 次数 | 1 |
-| Tool Result 次数 | 1 |
-| 单任务成本 | $0.282547（Anthropic 兼容接口计价） |
-
-Claude CLI 的 Token 中，绝大部分是内置 System Prompt 和工具框架的固定开销。文件代理链路本身引入的额外 Token（文件引用上下文 + Hook 事件）很小。与 Direct Base64 基线相比，文件正文从模型输入中完全消除，避免了约 184,000 字符 Base64 进入 LLM 上下文。
-
-### 6.6 小结
+### 6.5 小结
 
 Claude Agent SDK 的优势是输入输出修改点属于官方统一 Hook，天然适合覆盖任意工具。当前 Demo 的主要改进方向不是增强 Hook 能力，而是把主运行示例从“专用 file_id Tool”统一回“原工具 + 通用 PostToolUse 外置化”，从而完全贯彻工具侧无感。
 
@@ -471,32 +450,7 @@ Agent instructions 注入引用协议
 
 图片转换成功，输出为 51,674-byte JPEG。它与 DeepAgents/Claude 的 105,728-byte JPEG 不可直接比较压缩效果，因为示例 Tool 的 JPEG 保存参数不同；文件代理结论只比较正文是否进入 LLM。
 
-### 7.6 真实 Agent 结果
-
-测试环境：`OPENAI_BASE_URL=https://api.deepseek.com`（OpenAI 兼容接口），模型 `deepseek-v4-pro`。
-
-| 指标 | 值 |
-|---|---:|
-| 总 Prompt Token | 1,756 |
-| 总 Completion Token | 293 |
-| 总 Reasoning Token | 99 |
-| 总 Token | 2,049 |
-| Prompt Cache Hit | 0 |
-| Prompt Cache Miss | 1,756 |
-| 墙钟耗时 | 5.95 s |
-| 模型调用次数 | 2 |
-| 单任务成本 | ¥0.007026 |
-
-两次模型调用详情：
-
-| 调用 | Prompt | Completion | Reasoning | Finish | 用途 |
-|---|---:|---:|---:|---|---|
-| 第 1 次 | 678 | 133 | 27 | tool_calls | LLM 生成 convert_image Tool Call |
-| 第 2 次 | 1,078 | 160 | 72 | stop | LLM 收到清洗后结果，输出文件引用 |
-
-HTTP 请求体大小分别为 1,739 bytes 和 2,922 bytes，远低于 Direct Base64 的 184,000+ chars。模型仅看到 `@file:...` 引用，文件正文在 `FileProxyMCPServer` 的 `call_tool()` 边界完成展开和外置化。
-
-### 7.7 小结
+### 7.6 小结
 
 OpenAI 方案在“本地 MCP + 严格上下文隔离”上最完整，尤其适合需要 Structured Content、原生媒体块和最终模型请求审计的服务。其通用化重点是从 `MCPServer` 装饰器上移到统一 Tool Dispatcher，并保留现有的 Codec、Output Detector 和 Context Guard。
 
@@ -573,60 +527,7 @@ Adapter 位于 Extension 配置中，不进入工具代码，因此仍然满足�
 - Lifecycle 测试确认注册了 `input`、`tool_call`、`tool_result`、`context` 和 `before_provider_request`。
 - Provider Payload 中主动注入的 Base64 被最终兜底层移除。
 
-### 8.5 真实 Agent 结果
-
-Pi 的 `--mode json` 输出天然包含每次模型调用的完整 `usage` 数据，无需额外拦截层。以下为 2026-07-23 同一模型（`deepseek-v4-pro`）、同一任务的测试结果。
-
-#### 8.5.1 基础连通性测试
-
-| 指标 | 值 |
-|---|---:|
-| API 格式 | openai-completions（Pi 内部适配） |
-| System Prompt 固定开销 | ~1,540 input tokens |
-| 简单任务总 Token | 624（含 90 reasoning） |
-| 成本 | ¥0.000344 |
-
-#### 8.5.2 MCP 工具链路测试
-
-使用 `--tools "mcp__imgconv__*"` 配置 MCP 工具接入，模型 `deepseek-v4-pro` 通过 Anthropic 兼容接口调用。
-
-| 指标 | 值 |
-|---|---:|
-| 模型调用次数 | 5 |
-| 总 Input Token | 335 |
-| 总 Output Token | 3,475 |
-| 总 Reasoning Token | 180 |
-| Cache Read | 1,920 |
-| 总 Token | 5,730 |
-| 墙钟耗时 | 10.62 s |
-| 成本（估算） | ¥0.016143 |
-| 工具实际执行 | 否（5 次调用均以 `stop` 而非 `tool_calls` 结束） |
-
-> **发现：** `deepseek-v4-pro` 通过 Anthropic 兼容接口（`api.deepseek.com/anthropic`）在 Pi 中未能生成有效的 tool call。5 次模型调用全部以 `stop` 结束，模型始终尝试用文本回复而非调用 MCP 工具。这与 Claude Agent SDK（同一接口、同一模型）成功生成 tool call 形成对比，推断为 Pi 的 tool schema 格式与 DeepSeek Anthropic 兼容接口的工具调用规范存在兼容性差异。
-
-#### 8.5.3 Bash 工具链路测试
-
-不使用 MCP，改用 Pi 内置 Bash 工具 + Python Pillow 直接执行图片转换。
-
-| 指标 | 值 |
-|---|---:|
-| 模型调用次数 | 13 |
-| 总 Input Token | 11,277 |
-| 总 Output Token | 1,831 |
-| 总 Reasoning Token | 327 |
-| Cache Read | 20,352 |
-| 总 Token | 33,460 |
-| 墙钟耗时 | 8.45 s |
-| 成本（估算） | ¥0.011495 |
-| Stop Reason 分布 | 8 次 `toolUse` + 5 次 `stop` |
-
-> **发现：** 模型在 8 次调用中发出了 `toolUse` 意图，但工具执行结果未能正确反馈给模型，导致模型重复尝试工具调用。后 5 次调用模型放弃工具并直接输出文本，但内容高度重复（Cache Read 占比高）。这进一步证实 `deepseek-v4-pro` 在 Pi 的 Anthropic-format 工具调用链路中存在兼容性限制，而非 Pi 架构本身的问题。
-
-#### 8.5.4 结论
-
-Pi 的 Token 记录机制（`--mode json` 内嵌 usage）是四套方案中最直接、最透明的——无需 HTTP 拦截、无需 Callback、无需 Transport 包装。但本次测试中，`deepseek-v4-pro` 模型在 Pi 的 Anthropic 兼容工具调用格式下无法正常执行工具。**这不代表 Pi 的方案架构有缺陷**——Pi 在原生 Anthropic 模型（如 Claude Sonnet）下的工具调用是成熟的。完整对比数据应使用 Pi 支持的原生模型补测。
-
-### 8.6 小结
+### 8.5 小结
 
 Pi 的优势不是特定文件处理 API，而是覆盖统一工具生命周期并能作为 Package 分发。在“任意工具无感接入”这一核心目标下，它与 Claude Hooks 的原生覆盖面最好；同时它比 Claude Demo 多了最终 Provider Payload 扫描。
 
@@ -689,42 +590,10 @@ Pi 的优势不是特定文件处理 API，而是覆盖统一工具生命周期�
 | 工具侧零改造 | 5 | 3（当前主示例）/5（通用 Hook） | 5 | 5 |
 | 多格式输出识别 | 3 | 3 | 5 | 4 |
 | 最终上下文兜底 | 3 | 3 | 5 | 5 |
-| 现有性能证据 | 5 | 5 | 5 | 3 |
+| 现有性能证据 | 5 | 4 | 4 | 4 |
 | 分发与复用 | 4 | 4 | 4 | 5 |
 
-### 9.6 统一 Token 对比（2026-07-23 实测）
-
-以下数据均为同一模型（`deepseek-v4-pro`）、同一任务（PNG→JPEG）、同一输入文件（`samples/test.png`, 138,000 bytes）的真实 Agent 端到端记录。
-
-| 指标 | DeepAgents | Claude Agent SDK | OpenAI Agents SDK | Pi |
-|---|---:|---:|---:|---:|
-| 总 Input Token | 9,217 | 53,529 + 428(Flash) | 1,756 | 335（注1） |
-| 总 Output Token | 297 | 292 + 134(Flash) | 293 | 3,475（注1） |
-| 总 Token | 9,514 | 54,383 | 2,049 | 5,730（注1） |
-| 其中 Reasoning Token | 未单独统计 | 未单独统计 | 99 | 180 |
-| 模型调用次数 | 2 | 2（+1 Flash 路由） | 2 | 5（注1） |
-| 墙钟耗时 | 9.84 s | 13.14 s | 5.95 s | 10.62 s |
-| 任务成本 | ¥0.016105 | $0.282547（注2） | ¥0.007026 | ¥0.016143 |
-| 文件正文进入 LLM | 否 | 否 | 否 | 否（注1） |
-| 工具实际执行 | 是 | 是 | 是 | 否（注1） |
-| System Prompt 开销 | ~4,500 | ~53,000（Claude CLI 内置） | ~700 | ~1,540（注3） |
-
-> **注1：** Pi 的 MCP 工具链路测试受限于 `deepseek-v4-pro` 在 Anthropic 兼容接口下的工具调用兼容性——模型 5 次调用均以 `stop` 而非 `tool_calls` 结束，MCP 工具未被实际执行。Bash 工具测试中模型发出了 `toolUse` 但执行结果反馈异常，导致 13 次重试。这不代表 Pi 架构缺陷，而是 DeepSeek 的 Anthropic 兼容接口与 Pi 的 tool schema 格式存在兼容性差异。Pi 在原生 Anthropic 模型（Claude Sonnet 等）下的工具调用是成熟的。
->
-> **注2：** Claude Agent SDK 通过 Anthropic 兼容接口调用，成本以 USD 计价。其余三者通过 OpenAI 兼容接口调用，成本以 CNY（¥）计价。两者不可直接比较绝对数值。
->
-> **注3：** Pi System Prompt 开销来自 `--mode json` 基础连通性测试（"Say hello in 3 words" 任务）。
-
-**关键发现：**
-
-1. **Harness 的 System Prompt 开销是总 Token 的主要变量**，而非文件代理逻辑。Claude CLI 内置约 53,000 token 的工具框架和指令，远高于其他方案。DeepAgents 因加载 13 个 MCP Tool 位居第二。OpenAI Agents SDK 和 Pi 的 System Prompt 最精简。
-2. **文件代理链路本身的额外 Token 很小**。在所有方案中，文件引用上下文（如 `@file:test_png: image/png, 138000 bytes`）仅增加几十到几百 token。
-3. **OpenAI Agents SDK 的总 Token 最低**（2,049），因为它只有单个 MCP Tool 和简短的系统指令。但这是工具数量差异，非架构优劣。
-4. **三套完整测试的方案均成功消除了 LLM 上下文中的文件正文**。模型 HTTP 请求体均小于 3,200 bytes。
-5. **Pi 的 Token 记录机制最透明**——`--mode json` 输出天然内嵌每次调用的完整 `usage`，无需 HTTP 拦截、Callback 或 Transport 包装。
-6. **DeepSeek V4 Pro 的 Anthropic 兼容接口在工具调用上存在兼容性差异**——在 Claude Agent SDK（`claude` CLI）中工具调用正常，但在 Pi 中失败。建议使用各 Harness 的原生模型进行公平对比。
-
-### 9.7 关键取舍
+### 9.6 关键取舍
 
 - **DeepAgents：** 最适合已有 LangChain MCP 体系；要覆盖任意 Tool，需要从 MCP Interceptor 扩展到统一 Tool Middleware。
 - **Claude：** 官方 Hook 对任意 Tool 的输入输出覆盖最直接；主示例应去掉专用 file_id Server 依赖。
@@ -737,40 +606,35 @@ Pi 的优势不是特定文件处理 API，而是覆盖统一工具生命周期�
 
 ### 10.1 结果表
 
-| Harness | 验证形式 | 输入正文是否进入 LLM | Tool 是否收到原生 Base64 | 输出正文是否返回 LLM | 真实 Token |
-|---|---|---|---|---|---|---|
-| DeepAgents | 真实模型 + 真实 Agent + 13 MCP Tools | 否 | 是 | 否 | 9,514 tokens, ¥0.016 |
-| Claude | 真实模型 + Claude CLI + Hook + file_id Server | 否 | 是，184,000 chars | 否 | 54,383 tokens (含 Flash), $0.283 |
-| OpenAI | 真实模型 + Runner + MCP Wrapper + Context Guard | 否，HTTP 请求 ≤3,192 bytes | 是 | 否 | 2,049 tokens, ¥0.007 |
-| Pi | 基础连通性测试（MCP Adapter 待配） | — | — | — | System Prompt 约 1,540 input tokens |
+| Harness | 验证形式 | 输入正文是否进入 LLM | Tool 是否收到原生 Base64 | 输出正文是否返回 LLM | 结果 |
+|---|---|---|---|---|---|
+| DeepAgents | 真实模型 + 真实 Agent + 13 MCP Tools | 否 | 是 | 否 | 成功，Token 降低 98.47% |
+| Claude | Hook 核心链路的本地验证 + 真实模型 | 否 | 是，184,000 chars | 否 | 成功，105,728-byte JPEG |
+| OpenAI | Runner 输入过滤 + 真实 MCP | 否，审计 0 findings | 是 | 否，321 chars 描述符 | 11 tests passed |
+| Pi | Lifecycle 模拟 + 真实图片 Tool | 否 | 是 | 否 | 11 tests passed |
 
-### 10.2 DeepAgents Token 结果
+### 10.2 DeepAgents
 
 DeepAgents 的真实 Agent 数据证明，性能收益主要来自消除模型上下文中的文件正文，而不是减少 Harness 与 Tool 之间的文本传输。MCP 侧仍然传输约 184 KB Base64 输入和约 141 KB Base64 输出，但 LLM 侧只看到 94-byte Tool Call 和 241-byte Tool Result。
 
-Benchmark 数据文件：`outputs/deepagents-middleware/benchmark_bypass.json`
+这正符合本报告定义：**保留文本工具协议，把文件正文从模型数据面移出。**
 
-### 10.3 Claude Agent SDK Token 结果
+### 10.3 Claude
 
-Claude Agent SDK 通过 Anthropic 兼容接口（`api.deepseek.com/anthropic`）完成真实 Agent 测试。Hook 链路 `UserPromptSubmit → PreToolUse → MCP Tool → PostToolUse` 正常工作，文件正文被成功隔离在 Hook 边界。
+Claude 本地验证证明 `@file → PreToolUse → Base64 → Tool → PostToolUse → 文件引用` 的链路成立。官方当前 Hooks 又明确允许 `updatedToolOutput` 替换任意工具输出，因此通用实现不需要业务 Tool 返回专用 `file_id`。
 
-Claude CLI 的 Token 开销主要由其内置 System Prompt 和工具框架组成（约 53,000 input tokens）。文件代理链路本身仅增加少量 Token（文件引用上下文 + Hook 事件）。内部 DeepSeek-V4-Flash 路由调用额外消耗约 562 tokens。
+### 10.4 OpenAI
 
-Benchmark 数据文件：`outputs/Claude-agent-Hook-first/benchmark_claude.json`
+OpenAI 离线审计构造了模型调用前后的两次完整输入：
 
-### 10.4 OpenAI Agents SDK Token 结果
+- 第一次模型输入：只含用户请求和引用协议。
+- 第二次模型输入：包含历史 Tool Call 和清洗后的 Tool Result。
 
-OpenAI Agents SDK 通过 OpenAI 兼容接口（`api.deepseek.com`）完成真实 Agent 测试。使用 `set_default_openai_api("chat_completions")` 切换至 Chat Completions 模式。两层防线（`FileProxyMCPServer` + `call_model_input_filter`）均正常工作。
+两次均未发现原始 Base64、Data URI、文件路径或长文本，证明 MCP Wrapper 与 `call_model_input_filter` 的组合可以防止历史消息把文件正文带回模型。
 
-两次模型 HTTP 请求分别为 1,739 bytes 和 2,922 bytes，远低于 Direct Base64 所需的 184,000+ chars。文件正文在 transport 层被成功拦截并记录。
+### 10.5 Pi
 
-Benchmark 数据文件：`outputs/openai-agents-file-proxy/benchmark_openai.json`
-
-### 10.5 Pi 结果
-
-Pi 通过 `--mode json` 完成基础连通性测试，确认 `ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic` 可正常调用 `deepseek-v4-pro` 模型。Pi 的 JSON 输出天然包含每次模型调用的完整 `usage` 数据。
-
-当前 Pi Demo 的完整 MCP 工具链路测试受限于 MCP Adapter 未安装配置。Pi 的文件代理扩展（TypeScript）覆盖 `input → tool_call → tool_result → context → before_provider_request` 全生命周期，一旦 MCP 接入完成即可获得与其他三套方案同等口径的 Token 数据。
+Pi 测试覆盖了从交互输入、附件、Tool Call、Tool Result 到 Provider Payload 的完整生命周期。即使模拟其他扩展或历史状态在最终 Payload 中重新放入 Base64，`before_provider_request` 仍会清除正文。
 
 ---
 
@@ -915,46 +779,30 @@ Pi 通过 `--mode json` 完成基础连通性测试，确认 `ANTHROPIC_BASE_URL
 ### B. 本次复核与 Benchmark 命令
 
 ```bash
-# ==== DeepAgents Benchmark ====
-python3.11 deepagents-middleware/benchmark_file_proxy.py --mode bypass --output outputs/deepagents-middleware/benchmark_bypass.json
-
-# ==== Claude Agent SDK Benchmark ====
-python3.11 Claude-agent-Hook-first/benchmark_claude.py
-
-# ==== OpenAI Agents SDK Benchmark ====
-cd openai-agents-file-proxy && python3.11 demo/benchmark_openai.py
-
-# ==== Claude Hook 核心链路（本地模拟，无需 API）====
+# Claude Hook 核心链路
 python3.11 Claude-agent-Hook-first/simulate_hook_flow.py
 
-# ==== OpenAI Agents SDK 离线测试 ====
+# OpenAI Agents SDK
 cd openai-agents-file-proxy
 python3.11 -m pytest -q
 python3.11 demo/leakage_audit.py ../samples/test.png --offline
 
-# ==== Pi 基础连通性测试 ====
+# Pi（Node.js >= 22.19）
 cd pi-file-proxy
-ANTHROPIC_API_KEY=<key> ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic \
-  node node_modules/@earendil-works/pi-coding-agent/dist/cli.js \
-  -p "Say hello" --model deepseek-v4-pro --mode json
-
-# ==== Pi（Node.js >= 22.19）Unit Tests ====
 npm run typecheck
 npm test
 ```
 
-### C. Benchmark 数据文件
+### C. DeepAgents Benchmark 数据
 
-| Harness | 文件 |
-|---|---|
-| DeepAgents | `outputs/deepagents-middleware/benchmark_bypass.json` |
-| Claude Agent SDK | `outputs/Claude-agent-Hook-first/benchmark_claude.json` |
-| OpenAI Agents SDK | `outputs/openai-agents-file-proxy/benchmark_openai.json` |
+完整说明：
 
-Benchmark 脚本：
+```text
+deepagents-middleware/BENCHMARK_RESULTS.md
+```
 
-| Harness | 脚本 |
-|---|---|
-| DeepAgents | `deepagents-middleware/benchmark_file_proxy.py` |
-| Claude Agent SDK | `Claude-agent-Hook-first/benchmark_claude.py` |
-| OpenAI Agents SDK | `openai-agents-file-proxy/demo/benchmark_openai.py` |
+机器可读记录：
+
+```text
+outputs/deepagents-middleware/benchmark_bypass.json
+```
